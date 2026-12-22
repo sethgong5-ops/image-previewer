@@ -460,4 +460,201 @@ H.describe("directory tree: definitions and uses", function()
     tree._activate(st)
     H.eq(105, #lines(st.tree_buf), "103 files, one closed directory")
   end)
+
+  -- The tree opens on the file it was called from.
+  local function open_from(file, cursor, tree_dir, opts)
+    reset()
+    T.fresh(opts)
+    T.add_getimg()
+    require("image_preview.index").reset()
+    vim.o.columns, vim.o.lines = 120, 40
+    vim.cmd("edit " .. vim.fn.fnameescape(file))
+    api.nvim_win_set_cursor(0, cursor or { 1, 0 })
+    local st = require("image_preview").tree(tree_dir)
+    H.wait(function()
+      tree._render_tree(st)
+      return not st.scanning and st.uses_ready and st.pending == 0
+    end, "the index")
+    return st
+  end
+
+  local function cursor_row(st)
+    return vim.trim(lines(st.tree_buf)[api.nvim_win_get_cursor(st.tree_win)[1]])
+  end
+
+  H.it("opens on the file it was called from: the way to it and the file open, the cursor on it", function()
+    local dir = T.project_copy()
+    local st = open_from(dir .. "/src/components/Banner.tsx", { 1, 0 }, dir .. "/src")
+    H.eq({
+      "▸ constants.ts",
+      "▾ components/",
+      "  ▾ Banner.tsx",
+      "    ▾ defined here",
+      "        bannerBg",
+      "        promo",
+      "    ▾ used here",
+      "        bannerBg",
+      "        promo",
+      "▾ pages/",
+      "  ▸ Home.tsx",
+    }, lines(st.tree_buf))
+    H.eq("▾ Banner.tsx", cursor_row(st))
+    H.eq(nil, st.reveal, "nothing more to wait for")
+    -- beside it, the images of that file
+    H.wait(preview_settled(st), "the grid")
+    local text = table.concat(lines(st.prev_buf), "\n")
+    H.match("bannerBg%s+promo", text)
+    H.ok(not text:find("avatar", 1, true), "not the images of other files")
+  end)
+
+  H.it("lands on the image of the line the cursor was on", function()
+    local dir = T.project_copy()
+    local file = dir .. "/src/components/Banner.tsx"
+    -- line 5 defines `promo`
+    local st = open_from(file, { 5, 0 }, dir .. "/src")
+    H.eq(6, api.nvim_win_get_cursor(st.tree_win)[1], "promo under 'defined here'")
+    H.eq("promo", cursor_row(st))
+    H.wait(preview_settled(st), "the preview")
+    H.match("Banner.tsx:5", table.concat(lines(st.prev_buf), "\n"))
+    -- line 6 uses two images: the one the cursor is in
+    local line6 = vim.fn.readfile(file)[6]
+    st = open_from(file, { 6, line6:find("{promo}", 1, true) + 1 }, dir .. "/src")
+    H.eq(9, api.nvim_win_get_cursor(st.tree_win)[1], "promo under 'used here'")
+    st = open_from(file, { 6, 0 }, dir .. "/src")
+    H.eq(8, api.nvim_win_get_cursor(st.tree_win)[1], "the first image of the line")
+  end)
+
+  H.it("waits for a file that only uses images to become known, and goes to the use", function()
+    reset()
+    T.fresh({ uuid = { urls = T.cdn_templates() } })
+    require("image_preview.index").reset()
+    local dir = T.project_copy(usage_project)
+    vim.o.columns, vim.o.lines = 160, 50
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/Banner.tsx"))
+    api.nvim_win_set_cursor(0, { 11, 20 }) -- <img src={IMG.logo} />
+    local st = require("image_preview").tree(dir)
+    H.wait(function()
+      tree._render_tree(st)
+      return not st.scanning and st.uses_ready and st.pending == 0
+    end, "the index")
+    H.eq("IMG.logo", cursor_row(st))
+    local open_files = 0
+    for _, l in ipairs(lines(st.tree_buf)) do
+      open_files = open_files + (l:find("^%s*▾ [%w_]+%.tsx?$") and 1 or 0)
+    end
+    H.eq(1, open_files, "only this file is open")
+  end)
+
+  H.it("starts at the top when the file is not in the tree, or when told not to", function()
+    local dir = T.project_copy()
+    local closed = { "▸ constants.ts", "▾ components/", "  ▸ Banner.tsx", "▾ pages/", "  ▸ Home.tsx" }
+    -- a file without images
+    local st = open_from(dir .. "/src/components/Button.tsx", { 1, 0 }, dir .. "/src")
+    H.eq(closed, lines(st.tree_buf))
+    H.eq(1, api.nvim_win_get_cursor(st.tree_win)[1])
+    H.eq(nil, st.reveal)
+    -- a file outside the directory that is shown
+    st = open_from(dir .. "/src/components/Banner.tsx", { 1, 0 }, dir .. "/src/pages")
+    H.eq(nil, st.reveal)
+    H.ok(not table.concat(lines(st.tree_buf), "\n"):find("Banner", 1, true))
+    H.eq(1, api.nvim_win_get_cursor(st.tree_win)[1])
+    -- turned off
+    st = open_from(dir .. "/src/components/Banner.tsx", { 1, 0 }, dir .. "/src", { tree = { reveal = false } })
+    H.eq(closed, lines(st.tree_buf))
+    H.eq(1, api.nvim_win_get_cursor(st.tree_win)[1])
+  end)
+
+  H.it("does not pull the cursor back once the user has moved it", function()
+    local dir = T.project_copy()
+    local st = open(dir .. "/src") -- from no file
+    local from = { paths = { st.dir .. "/components/Banner.tsx" }, lnum = 1, col = 0 }
+    -- the file becomes known late; meanwhile the user went to another row
+    st.reveal = vim.deepcopy(from)
+    api.nvim_set_current_win(st.tree_win)
+    api.nvim_win_set_cursor(st.tree_win, { 4, 0 })
+    vim.cmd("doautocmd CursorMoved")
+    tree._render_tree(st)
+    H.eq(nil, st.reveal)
+    H.eq(5, #lines(st.tree_buf), "nothing was opened")
+    H.eq(4, api.nvim_win_get_cursor(st.tree_win)[1])
+    -- opening or closing something counts as well
+    st.reveal = vim.deepcopy(from)
+    goto_line(st, "constants.ts")
+    st.placed = 1
+    tree._activate(st)
+    H.eq(nil, st.reveal)
+    H.eq("▾ constants.ts", cursor_row(st))
+    -- left alone, the cursor goes to the file as soon as it is known
+    st.reveal = vim.deepcopy(from)
+    st.placed = api.nvim_win_get_cursor(st.tree_win)[1]
+    tree._render_tree(st)
+    H.eq("▾ Banner.tsx", cursor_row(st))
+  end)
+
+  H.it("finds the file through symbolic links", function()
+    local dir = T.project_copy()
+    local link = vim.fn.tempname()
+    H.ok(vim.loop.fs_symlink(dir, link), "a link to the project")
+    -- the file was opened through the link
+    local st = open_from(link .. "/src/constants.ts", { 5, 0 }, dir .. "/src")
+    H.eq("hero", cursor_row(st))
+    -- the directory is given through the link
+    st = open_from(dir .. "/src/constants.ts", { 1, 0 }, link .. "/src")
+    H.eq("▾ constants.ts", cursor_row(st))
+    vim.loop.fs_unlink(link)
+  end)
+
+  H.it("opens nothing else on the way to the file, in a project with very many files", function()
+    reset()
+    T.fresh()
+    require("image_preview.index").reset()
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir .. "/many/deep", "p")
+    vim.fn.mkdir(dir .. "/many/other", "p")
+    for i = 1, 205 do
+      vim.fn.writefile({ ('export const P%d = "%s/hero.png";'):format(i, T.serve()) }, ("%s/many/%sf%d.ts"):format(dir, i % 2 == 0 and "deep/" or "", i))
+    end
+    vim.fn.writefile({ ('export const Q = "%s/bg.png";'):format(T.serve()) }, dir .. "/many/other/g.ts")
+    vim.o.columns, vim.o.lines = 120, 40
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/many/deep/f200.ts"))
+    local st = require("image_preview").tree(dir)
+    H.wait(function()
+      tree._render_tree(st)
+      return not st.scanning and st.uses_ready and st.pending == 0
+    end, "the index")
+    H.eq("P200", cursor_row(st), "the image of the cursor's line")
+    local open_rows = {}
+    for _, l in ipairs(lines(st.tree_buf)) do
+      if l:find("▾", 1, true) then
+        open_rows[#open_rows + 1] = vim.trim(l)
+      end
+    end
+    H.eq({ "▾ many/", "▾ deep/", "▾ f200.ts", "▾ defined here" }, open_rows)
+    H.match("▸ other/", table.concat(lines(st.tree_buf), "\n"))
+    -- rows were only made for this one file
+    local built = 0
+    local function visit(node)
+      for _, c in ipairs(node.children) do
+        if c.kind == "file" then
+          built = built + (c.built and 1 or 0)
+        elseif c.kind == "dir" then
+          visit(c)
+        end
+      end
+    end
+    visit(st.root)
+    H.eq(1, built)
+    -- and the file is in view, far down the list
+    local cur = api.nvim_win_get_cursor(st.tree_win)[1]
+    local top, bot = vim.fn.line("w0", st.tree_win), vim.fn.line("w$", st.tree_win)
+    H.ok(cur > 100, "far down: row " .. cur)
+    H.ok(cur >= top and cur <= bot, "in the window")
+    -- it stays open when the rows are built again
+    require("image_preview.index").refresh(st.idx.root)
+    H.wait(function()
+      return not st.scanning
+    end, "the index again")
+    H.eq("P200", cursor_row(st))
+    H.match("▾ f200.ts", table.concat(lines(st.tree_buf), "\n"))
+  end)
 end)

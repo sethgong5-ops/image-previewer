@@ -44,9 +44,10 @@ cp "$work/uuidproj/.nvim.lua" "$work/usageproj/.nvim.lua"
 cp -r "$root/tests/fixtures/anim-project" "$work/animproj"
 grep -rl PORT "$work/animproj" | xargs sed -i "s/PORT/$port/g"
 # where images stand: a long line (wrapped, or scrolled sideways), tabs, wide characters
+mkdir -p "$work/placeproj/src"
 filler='const a_rather_long_name = 1; const another_long_name = 2; const and_one_more_of_them = 3; const last = 4;'
 printf '%s const far = "http://127.0.0.1:%s/hero.png";\n\tconst 图片 = "http://127.0.0.1:%s/avatar.jpg";\nconst pair = ["http://127.0.0.1:%s/coupon.png", "http://127.0.0.1:%s/avatar.jpg"]; const third = "http://127.0.0.1:%s/hero.png";\n' \
-  "$filler" "$port" "$port" "$port" "$port" "$port" > "$work/proj/src/place.ts"
+  "$filler" "$port" "$port" "$port" "$port" "$port" > "$work/placeproj/src/place.ts"
 cat > "$work/init.lua" <<LUA
 vim.opt.runtimepath:prepend("$root")
 vim.o.termguicolors = true
@@ -85,7 +86,8 @@ shot() { DISPLAY=$display import -window root "$out/$1.png"; echo "saved $out/$1
 keys ':source .nvim.lua\r:ImgInline\r' 4; keys ':echo ""\r' 1; shot inline
 keys '7\x05' 2;                                                 shot inline-scrolled
 keys ':ImgInline off\r' 2;                                      shot inline-off
-keys ':ImgTree src\r' 3; keys '\rjj' 3; keys ':echo ""\r' 1;    shot tree
+# the tree opens on the file it is called from, on the image of the cursor's line
+keys ':5\r:ImgTree src\r' 4; keys ':echo ""\r' 1;               shot tree
 keys 'k' 2;                                                     shot tree-grid
 keys '\tE' 3;                                                   shot tree-thumbs
 keys 'q' 1
@@ -97,12 +99,12 @@ keys ":cd $work/usageproj\r:source .nvim.lua\r:edit src/Banner.tsx\r:ImgInline\r
 keys ":edit src/Gallery.tsx\r:ImgInline\r" 4; keys '8\x05' 2; keys ':echo ""\r' 1;                          shot refs-groups
 keys ':12\r:ImgGroup\r' 4; keys ':echo ""\r' 1;                                                           shot refs-group
 keys 'q' 1
-keys ':ImgTree .\r' 4; keys 'j\r' 2; keys 'jjjj' 3; keys ':echo ""\r' 1;                                  shot refs-tree
+keys ':edit src/Banner.tsx\r:11\r:ImgTree .\r' 5; keys ':echo ""\r' 1;                                   shot refs-tree
 keys 'gg/constants.ts\r' 1; keys '\r' 2; keys '\t' 3; keys ':echo ""\r' 1;                                shot refs-tree-thumbs
 keys 'q' 1
 # Each image under its constant: on a wrapped line, with the window scrolled
 # sideways, after a tab and after wide characters, three on one line.
-keys ":cd $work/proj\r:edit src/place.ts\r:set wrap\r:ImgInline\r" 5; keys ':echo ""\r' 1; shot place-wrap
+keys ":cd $work/placeproj\r:edit src/place.ts\r:set wrap\r:ImgInline\r" 5; keys ':echo ""\r' 1; shot place-wrap
 keys ':set showbreak=>>>\r' 2; keys ':echo ""\r' 1;                                           shot place-showbreak
 keys ':set showbreak= nowrap\r' 2; keys ':echo ""\r' 1;                                       shot place-nowrap
 keys '40zl' 2; keys ':echo ""\r' 1;                                                           shot place-scrolled

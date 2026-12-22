@@ -333,6 +333,80 @@ local function each_file(node, fn)
   end
 end
 
+--- The node of a file, by its path.
+local function find_file(root, path)
+  if path:sub(1, #root.path + 1) ~= root.path .. "/" then
+    return nil
+  end
+  local node = root
+  for part in path:sub(#root.path + 2):gmatch("[^/]+") do
+    local found
+    for _, c in ipairs(node.children) do
+      if c.name == part and (c.kind == "dir" or c.kind == "file") then
+        found = c
+        break
+      end
+    end
+    if not found then
+      return nil
+    end
+    node = found
+  end
+  return node.kind == "file" and node or nil
+end
+
+--- The tree opens on the file it was called from: the way to the file is
+--- opened, and the file itself, and the cursor goes to the file, or to the
+--- image on the line the cursor was on there. Nothing else is opened.
+--- The file may only become known later (the index is still being built,
+--- uses are found after names, a uuid has to be asked about), so this runs
+--- before each drawing until everything is known; it stops for good as soon
+--- as the user does something in the tree.
+---@return string|nil id  of the row the cursor should go to
+local function reveal(st, pending)
+  local r = st.reveal
+  local file
+  for _, path in ipairs(r.paths) do
+    file = find_file(st.root, path)
+    if file then
+      break
+    end
+  end
+  local target
+  if file and file.count + file.used > 0 then
+    local dir = file.parent
+    while dir and dir ~= st.root do
+      dir.open = true
+      st.touched[node_id(dir)] = true -- stays open when the rows are built again
+      dir = dir.parent
+    end
+    file.open = true
+    ensure_children(file, st.eager)
+    target = file
+    local on_line
+    for _, group in ipairs(file.children) do
+      for _, img in ipairs(group.children) do
+        local m = img.match
+        if m.lnum == r.lnum and img.count + img.used > 0 then
+          on_line = on_line or img
+          if r.col >= m.col and r.col < (m.end_col or m.col + 1) then
+            on_line = img
+            break
+          end
+        end
+      end
+    end
+    if on_line then
+      on_line.parent.open = true
+      target = on_line
+    end
+  end
+  if not st.scanning and st.uses_ready and pending == 0 then
+    st.reveal = nil -- nothing more will turn up
+  end
+  return target and node_id(target) or nil
+end
+
 -- ---------------------------------------------------------------------------
 -- drawing
 -- ---------------------------------------------------------------------------
@@ -532,6 +606,8 @@ local function render_tree(st)
 
   local pending = recount(st.root, st.eager)
   st.pending = pending
+  local revealed = st.reveal and reveal(st, pending) or nil
+  keep_id = revealed or keep_id
   st.nodes = flatten(st.root, st.eager)
   local top, bot = tree_range(st)
   local builders, virt, right = {}, {}, {}
@@ -632,6 +708,13 @@ local function render_tree(st)
       end
     end
     api.nvim_win_set_cursor(st.tree_win, { line, 0 })
+    st.placed = line
+    if revealed then
+      -- in view, with what is around it
+      api.nvim_win_call(st.tree_win, function()
+        vim.cmd("normal! zz")
+      end)
+    end
   end
   winbar(st)
 end
@@ -876,6 +959,7 @@ local function activate(st)
   if not node then
     return
   end
+  st.reveal = nil
   if node.kind == "image" then
     return jump(st, node)
   end
@@ -890,6 +974,7 @@ local function set_open(st, open)
   if not node then
     return
   end
+  st.reveal = nil
   if node.kind ~= "image" and node.open ~= open then
     node.open = open
     st.touched[node_id(node)] = true
@@ -902,6 +987,7 @@ local function set_open(st, open)
 end
 
 local function set_all(st, open)
+  st.reveal = nil
   local function visit(node)
     for _, c in ipairs(node.children) do
       if c.kind == "file" then
@@ -1070,6 +1156,37 @@ local function close(st)
   end
 end
 
+--- The file in the current window and the cursor's place in it, when the
+--- file is inside the directory. Its path as the tree may know it: with
+--- symbolic links followed, as it is written, and under the directory as it
+--- was given (the directory itself may be reached through a link).
+function M._came_from(dir, real)
+  local buf = api.nvim_get_current_buf()
+  local name = api.nvim_buf_get_name(buf)
+  if name == "" or vim.bo[buf].buftype ~= "" then
+    return nil
+  end
+  local abs = vim.fn.fnamemodify(name, ":p")
+  local given = vim.fn.fnamemodify(dir, ":p"):gsub("/+$", "")
+  local paths, seen = {}, {}
+  local function add(path)
+    if path and not seen[path] and path:sub(1, #real + 1) == real .. "/" then
+      seen[path] = true
+      paths[#paths + 1] = path
+    end
+  end
+  add(uv.fs_realpath(abs))
+  add(abs)
+  if abs:sub(1, #given + 1) == given .. "/" then
+    add(real .. abs:sub(#given + 1))
+  end
+  if #paths == 0 then
+    return nil
+  end
+  local cursor = api.nvim_win_get_cursor(0)
+  return { paths = paths, lnum = cursor[1], col = cursor[2] }
+end
+
 --- Open the tree for a directory in a new tab page.
 ---@param dir string|nil
 ---@param only { defs: image_preview.Match[], title: string }|nil  show just these images
@@ -1082,10 +1199,12 @@ function M.open(dir, only)
     return nil
   end
   local origin = api.nvim_get_current_win()
+  local came_from = (not only and config.options.tree.reveal ~= false) and M._came_from(dir, real) or nil
   vim.cmd("tabnew")
   local st = {
     dir = real,
     only = only,
+    reveal = came_from,
     root = new_node("dir", real, real, nil),
     origin_win = origin,
     tab = api.nvim_get_current_tabpage(),
@@ -1135,6 +1254,9 @@ function M.open(dir, only)
     group = st.group,
     buffer = st.tree_buf,
     callback = function()
+      if st.reveal and st.placed and api.nvim_win_is_valid(st.tree_win) and api.nvim_win_get_cursor(st.tree_win)[1] ~= st.placed then
+        st.reveal = nil -- the user went somewhere else: stay there
+      end
       st.preview_soon.call()
     end,
   })

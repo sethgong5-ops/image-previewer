@@ -82,6 +82,9 @@ M.defaults = {
     width = 0.42,    -- width of the tree window: fraction of the screen, or columns when > 1
     thumb_cols = 12, -- thumbnail box used by the grid and by thumbnails inside the tree
     thumb_rows = 3,
+    -- Open on the file the tree was called from: the way to it and the file
+    -- itself open, the cursor on it (or on the image of the cursor's line).
+    reveal = true,
     -- Directories that are never entered.
     ignore = { ".git", "node_modules", "dist", "build", "out", ".next", ".nuxt", "coverage", "vendor", "target" },
     -- Only files with these extensions are read.

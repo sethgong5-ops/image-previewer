@@ -622,6 +622,7 @@ H.describe("references: the whole group", function()
     vim.o.columns, vim.o.lines = 160, 50
     local st = require("image_preview").group()
     H.ok(st, "a tree opened")
+    H.eq(nil, st.reveal, "the group view keeps its own content")
     H.wait(function()
       tree._render_tree(st)
       return not st.scanning and st.pending == 0 and #api.nvim_buf_get_lines(st.tree_buf, 0, -1, false) > 3
