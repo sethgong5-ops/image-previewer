@@ -219,6 +219,8 @@ local bit = bit or require("bit")
 local bxor, band, rshift = bit.bxor, bit.band, bit.rshift
 local crc_table
 
+local has_ffi, ffi = pcall(require, "ffi")
+
 local function crc32(s)
   if not crc_table then
     crc_table = {}
@@ -237,14 +239,22 @@ local function crc32(s)
   local c = -1 -- 0xFFFFFFFF
   local t = crc_table
   local n = #s
-  local i = 1
-  while i <= n do
-    local j = math.min(i + 255, n)
-    local bytes = { byte(s, i, j) }
-    for k = 1, #bytes do
-      c = bxor(t[band(bxor(c, bytes[k]), 255)], rshift(c, 8))
+  if has_ffi then
+    -- LuaJIT: read the bytes in place, many times faster
+    local p = ffi.cast("const uint8_t *", s)
+    for i = 0, n - 1 do
+      c = bxor(t[band(bxor(c, p[i]), 255)], rshift(c, 8))
     end
-    i = j + 1
+  else
+    local i = 1
+    while i <= n do
+      local j = math.min(i + 255, n)
+      local bytes = { byte(s, i, j) }
+      for k = 1, #bytes do
+        c = bxor(t[band(bxor(c, bytes[k]), 255)], rshift(c, 8))
+      end
+      i = j + 1
+    end
   end
   c = bxor(c, -1)
   if c < 0 then

@@ -101,7 +101,8 @@ function M.check()
   elseif not fetch.magick() then
     warn("animation: on, but ImageMagick is needed to take an animation apart; animated images show their first frame")
   else
-    info(("animation: on (the image on the cursor's line and the tree's large preview play; at most %d frames each)"):format(a.max_frames or 0))
+    local stats = require("image_preview.player").stats()
+    info(("animation: on (every animated image on screen plays; now in the terminal: %d, %.1f of at most %.0f MB)"):format(stats.playing, stats.bytes / 1048576, (a.total_bytes or 0) / 1048576))
   end
   if config.options.references == false then
     info("references: off (images are only shown where they are written)")

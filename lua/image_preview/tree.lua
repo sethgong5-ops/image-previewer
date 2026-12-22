@@ -447,13 +447,22 @@ end
 
 --- Thumbnail of an image for use inside a cell box; nil while it is not there.
 --- `held` collects what is drawn, so the terminal keeps those images.
-local function thumb(match, load, held)
+--- `moving`, when the thumbnail is really on screen: collects the animations
+--- drawn, and has the function to call when one of them is ready to play.
+--- The third value is the highlight group to draw with: the still's, or the
+--- animation's once it plays.
+local function thumb(match, load, held, moving)
   local entry = load and loader.get(match, "thumb") or loader.peek(match, "thumb")
   if load and entry and entry.status == "ready" and term.enabled() then
     local o = config.options.tree
     local p = loader.place(entry.image, o.thumb_cols, o.thumb_rows)
     held[p.key] = true
-    return p, entry
+    local hl = p.hl
+    if moving and player.playable(entry.image) then
+      moving.set[player.key(entry.image, "thumb", p.cols, p.rows)] = true
+      hl = player.want(entry.image, "thumb", p.cols, p.rows, moving.changed) or hl
+    end
+    return p, entry, hl
   end
   return nil, entry
 end
@@ -528,12 +537,15 @@ local function render_tree(st)
   local builders, virt, right = {}, {}, {}
   local held = {}
   st.held_tree = held
+  -- animations play in the rows that are in the window, not in the margin
+  local moving = { set = {}, changed = st.on_anim_tree }
+  st.moving_tree = moving.set
   for i, node in ipairs(st.nodes) do
     local b = line_builder()
     b.add(string.rep("  ", node.depth))
     if node.kind == "image" then
       if st.thumbs then
-        local p, entry = thumb(node.match, i >= top and i <= bot, held)
+        local p, entry, hl = thumb(node.match, i >= top and i <= bot, held, i >= top + 10 and i <= bot - 10 and moving or nil)
         if p then
           announce(st, node.path, node.match, entry)
         end
@@ -541,7 +553,7 @@ local function render_tree(st)
         local pad = string.rep(" ", node.depth * 2 + 2)
         b.add("  ")
         if p then
-          b.add(p.lines[1], p.hl).add(string.rep(" ", o.thumb_cols - p.cols))
+          b.add(p.lines[1], hl).add(string.rep(" ", o.thumb_cols - p.cols))
         else
           b.add(blank)
         end
@@ -550,7 +562,7 @@ local function render_tree(st)
         for r = 2, o.thumb_rows do
           local chunks = { { pad } }
           if p and p.lines[r] then
-            chunks[#chunks + 1] = { p.lines[r], p.hl }
+            chunks[#chunks + 1] = { p.lines[r], hl }
             chunks[#chunks + 1] = { string.rep(" ", o.thumb_cols - p.cols) }
           else
             chunks[#chunks + 1] = { blank }
@@ -624,13 +636,6 @@ local function render_tree(st)
   winbar(st)
 end
 
-local function stop_playing(st)
-  if st.playing then
-    player.stop(st.playing.handle)
-    st.playing = nil
-  end
-end
-
 local function current_node(st)
   if not (st.nodes and st.tree_win and api.nvim_win_is_valid(st.tree_win)) then
     return nil
@@ -654,7 +659,9 @@ local function render_preview(st)
   local draw = term.enabled()
   local held = {}
   st.held_prev = held
-  local keep_playing, play_error = false, nil
+  local play_error
+  local moving = { set = {}, changed = st.on_anim_prev }
+  st.moving_prev = moving.set
   local function rel(path)
     return path:sub(1, #st.dir + 1) == st.dir .. "/" and path:sub(#st.dir + 2) or vim.fn.fnamemodify(path, ":~:.")
   end
@@ -678,20 +685,15 @@ local function render_preview(st)
         local p = loader.place(entry.image, math.max(4, math.min(W - 2, max_cols)), math.max(2, math.min(H - 7, max_rows)), true)
         local hl = p.hl
         if player.playable(entry.image) then
-          -- the large picture of an animation plays
-          local id = ("%s|%dx%d"):format(m.key, p.cols, p.rows)
-          if not (st.playing and st.playing.id == id and not st.playing.handle.stopped) then
-            stop_playing(st)
-            local handle = player.play(entry.image, "preview", p.cols, p.rows, function()
-              st.preview_soon.call()
-            end)
-            st.playing = handle and { id = id, handle = handle } or nil
-          end
-          if st.playing then
-            keep_playing = true
-            hl = st.playing.handle.hl or hl
-          else
-            play_error = player.error(entry.image, "preview", p.cols, p.rows)
+          -- the large picture of an animation plays too
+          local key = player.key(entry.image, "preview", p.cols, p.rows)
+          moving.set[key] = true
+          local anim_hl, status = player.want(entry.image, "preview", p.cols, p.rows, moving.changed)
+          hl = anim_hl or hl
+          if status == "failed" then
+            play_error = "✗ not playing: " .. tostring(player.error(key))
+          elseif status == "full" then
+            play_error = "⏸ first frame only: the limit for animations in the terminal is reached"
           end
         end
         for r = 1, p.rows do
@@ -702,7 +704,7 @@ local function render_preview(st)
       line().add(" " .. node.name, "Title")
       line().add(" " .. loader.describe(entry.image))
       if play_error then
-        line().add(" ✗ not playing: " .. play_error, "DiagnosticWarn")
+        line().add(" " .. play_error, "DiagnosticWarn")
       end
     elseif entry.status == "error" then
       line().add(" " .. node.name, "Title")
@@ -732,7 +734,7 @@ local function render_preview(st)
       local last = math.min(first + per_row - 1, shown)
       local thumbs = {}
       for i = first, last do
-        thumbs[i] = { thumb(all[i].match, true, held) }
+        thumbs[i] = { thumb(all[i].match, true, held, moving) }
         announce(st, all[i].match.file or (all[i].path or node.path), all[i].match, thumbs[i][2])
       end
       for r = 1, o.thumb_rows do
@@ -741,7 +743,7 @@ local function render_preview(st)
           local p, entry = thumbs[i][1], thumbs[i][2]
           b.add(" ")
           if p and p.lines[r] then
-            b.add(p.lines[r], p.hl).add(string.rep(" ", cell_w - p.cols))
+            b.add(p.lines[r], thumbs[i][3]).add(string.rep(" ", cell_w - p.cols))
           elseif not p and r == 1 then
             local note = (entry and entry.status == "error") and "✗" or (draw and "⋯" or "▨")
             b.add(util.pad(note, cell_w), entry and entry.status == "error" and "DiagnosticError" or "Comment")
@@ -764,9 +766,6 @@ local function render_preview(st)
     end
   end
   apply(buf, pns, out)
-  if not keep_playing then
-    stop_playing(st)
-  end
 end
 
 -- ---------------------------------------------------------------------------
@@ -794,7 +793,7 @@ local function open_preview(st)
 end
 
 local function close_preview(st)
-  stop_playing(st)
+  st.moving_prev = nil
   if st.prev_win and api.nvim_win_is_valid(st.prev_win) then
     pcall(api.nvim_win_close, st.prev_win, true)
   end
@@ -1003,6 +1002,18 @@ local function rebuild(st)
   render_preview(st)
 end
 
+player.add_holder(function()
+  local moving = {}
+  for _, st in pairs(states) do
+    for _, set in ipairs({ st.moving_tree or {}, st.moving_prev or {} }) do
+      for key in pairs(set) do
+        moving[key] = true
+      end
+    end
+  end
+  return moving
+end)
+
 require("image_preview.images").add_holder(function()
   local held = {}
   for _, st in pairs(states) do
@@ -1040,7 +1051,6 @@ local function close(st)
     return
   end
   st.closed = true
-  stop_playing(st)
   loader.unlisten(st.listener)
   st.preview_soon.close()
   st.tree_soon.close()
@@ -1101,6 +1111,18 @@ function M.open(dir, only)
       render_tree(st)
     end
   end)
+  -- called when an animation on screen is ready to play (always the same
+  -- two functions: the player remembers them per animation)
+  st.on_anim_tree = function()
+    if not st.closed and st.thumbs then
+      st.tree_soon.call()
+    end
+  end
+  st.on_anim_prev = function()
+    if not st.closed then
+      st.preview_soon.call()
+    end
+  end
   st.listener = loader.listen(function(_, kind)
     if kind == "thumb" and (st.thumbs or st.has_optional) then
       st.tree_soon.call()

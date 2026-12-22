@@ -190,17 +190,34 @@ H.describe("animated images", function()
     H.eq({ 48, 24 }, { info.width, info.height })
   end)
 
-  H.it("has the terminal play it: every frame once, then the order to loop without end", function()
-    T.fresh({ transfer = "file" })
-    local image = get(T.images .. "/spin.gif")
-    local ready = false
-    local handle = player.play(image, "thumb", 6, 3, function()
-      ready = true
-    end)
+  -- A view of our own for the player: what it "has on screen", and a way
+  -- to wait until an animation plays.
+  local screen = {}
+  player.add_holder(function()
+    return screen
+  end)
+  local function changed() end
+  local function play(image, kind, cols, rows)
+    local key = player.key(image, kind, cols, rows)
+    screen[key] = true
+    local hl, status
     H.wait(function()
-      return ready
+      hl, status = player.want(image, kind, cols, rows, changed)
+      return hl or status == "full" or status == "failed"
     end, "the animation")
-    local id = handle.placement.id
+    return hl, status, key
+  end
+  local function fresh(opts)
+    screen = {}
+    player.dwell_ms = 5
+    return T.fresh(opts)
+  end
+
+  H.it("has the terminal play it: every frame once, then the order to loop without end", function()
+    fresh({ transfer = "file" })
+    local image = get(T.images .. "/spin.gif")
+    local hl = play(image, "thumb", 6, 3)
+    local id = tonumber(hl:match("%d+$"))
     local cmds = commands()
     H.eq(("a=T,U=1,q=2,f=100,t=f,i=%d,c=6,r=3"):format(id), cmds[1])
     H.eq(("a=f,q=2,f=100,t=f,i=%d,z=400"):format(id), cmds[2])
@@ -210,32 +227,26 @@ H.describe("animated images", function()
     -- v=1 is "loop forever": what the file says about repeating is never read
     H.eq(("a=a,q=2,i=%d,s=3,v=1"):format(id), cmds[6])
     H.eq(6, #cmds)
-    H.eq("ImagePreviewId" .. id, handle.hl)
-
-    player.stop(handle)
-    cmds = commands()
-    H.eq(("a=d,d=I,i=%d,q=2"):format(id), cmds[7])
-    H.eq(0, player._count())
+    H.eq({ playing = 1, bytes = 4 * 96 * 48 * 4, known = 1 }, player.stats()) -- four frames of 96x48
+    -- asking again sends nothing again
+    H.eq(hl, (player.want(image, "thumb", 6, 3, changed)))
+    H.eq(6, #commands())
   end)
 
   H.it("sends the frames' bytes when the terminal cannot read our files", function()
-    T.fresh({ transfer = "direct" })
+    fresh({ transfer = "direct" })
     local image = get(T.images .. "/ops-apng.png")
-    local ready = false
-    local handle = player.play(image, "thumb", 6, 3, function()
-      ready = true
-    end)
+    play(image, "thumb", 6, 3)
     H.wait(function()
-      return ready and count(commands(), "^a=a,.*s=3") == 1
-    end, "the animation")
+      return count(commands(), "^a=a,.*s=3") == 1
+    end, "the order to play")
     local cmds = commands()
     H.eq(1, count(cmds, "^a=T,U=1,q=2,f=100,t=d,"))
     H.eq(12, count(cmds, "^a=f,q=2,f=100,t=d,i=%d+,z=100,m=[01]$"))
-    player.stop(handle)
   end)
 
   H.it("leaves out frames rather than send too many bytes through the terminal", function()
-    T.fresh({ transfer = "direct" })
+    fresh({ transfer = "direct" })
     local fr = frames(get(T.images .. "/ops-apng.png"))
     local size = 0
     for _, path in ipairs(fr.paths) do
@@ -253,92 +264,197 @@ H.describe("animated images", function()
     H.eq(13, #paths)
   end)
 
-  H.it("plays the image on the cursor's line and stops when the cursor leaves", function()
-    T.fresh()
+  H.it("gives thumbnails fewer frames than the large preview", function()
+    fresh({ animation = { thumb_frames = 5 } })
+    local image = get(T.images .. "/ops-apng.png")
+    play(image, "thumb", 6, 3)
+    H.eq(4, count(commands(), "^a=f")) -- 13 frames, every third: 5
+    play(image, "preview", 12, 6)
+    H.eq(4 + 12, count(commands(), "^a=f"))
+  end)
+
+  H.it("sends several animations one after the other, never mixed", function()
+    fresh({ transfer = "direct" })
+    local names = { "spin.gif", "spin.webp", "spin-apng.png", "ops-apng.png" }
+    local list = {}
+    for i, name in ipairs(names) do
+      list[i] = get(T.images .. "/" .. name)
+      screen[player.key(list[i], "thumb", 6, 3)] = true
+      player.want(list[i], "thumb", 6, 3, changed)
+    end
+    H.wait(function()
+      return count(commands(), "^a=a,.*s=3") == 4
+    end, "all four to play")
+    -- each animation's commands stand together: T, then its frames, then a, a
+    local order, last = {}, nil
+    for _, c in ipairs(commands()) do
+      local id = c:match("i=(%d+)")
+      if id and id ~= last then
+        order[#order + 1] = id
+        last = id
+      end
+    end
+    H.eq(4, #order)
+    H.eq(4, player.stats().playing)
+  end)
+
+  H.it("does nothing for an image that only passes by", function()
+    fresh()
+    player.dwell_ms = 40
+    local image = get(T.images .. "/spin.gif")
+    local before = fetch._stats.conversions
+    local key = player.key(image, "thumb", 6, 3)
+    screen[key] = true
+    player.want(image, "thumb", 6, 3, changed)
+    screen[key] = nil -- scrolled away again before the moment passed
+    vim.wait(150)
+    H.eq(before, fetch._stats.conversions)
+    H.eq({ playing = 0, bytes = 0, known = 0 }, player.stats())
+    H.eq(0, #commands())
+  end)
+
+  H.it("keeps an animation that is off screen for a while, then takes it out", function()
+    fresh()
+    local image = get(T.images .. "/spin.gif")
+    local hl, _, key = play(image, "thumb", 6, 3)
+    local sent = #commands()
+    local now = (vim.uv or vim.loop).now()
+    -- off screen for a moment and back: still there, nothing is sent again
+    screen[key] = nil
+    player._sweep(now + 1000)
+    screen[key] = true
+    H.eq(hl, (player.want(image, "thumb", 6, 3, changed)))
+    H.eq(sent, #commands())
+    -- off screen for long: the terminal is told to forget it
+    screen[key] = nil
+    player._sweep((vim.uv or vim.loop).now() + player.idle_ms + 1)
+    H.eq(0, player.stats().playing)
+    H.eq(0, player.stats().bytes)
+    H.match("^a=d,d=I,i=%d+", commands()[sent + 1])
+    -- and when it comes back it is sent again, from the frames on disk
+    local before = fetch._stats.conversions
+    play(image, "thumb", 6, 3)
+    H.eq(before, fetch._stats.conversions)
+    H.eq(1, player.stats().playing)
+  end)
+
+  H.it("keeps all animations together under a limit: those off screen make room, the rest stay still", function()
+    local one = 4 * 96 * 48 * 4 -- four frames of 96x48
+    fresh({ animation = { total_bytes = 2 * one } })
+    local gif, webp, apng = get(T.images .. "/spin.gif"), get(T.images .. "/spin.webp"), get(T.images .. "/spin-apng.png")
+    local _, _, k1 = play(gif, "thumb", 6, 3)
+    play(webp, "thumb", 6, 3)
+    H.eq({ 2, 2 * one }, { player.stats().playing, player.stats().bytes })
+    -- a third one while the first two are on screen: it has to stay still
+    local hl, status, k3 = play(apng, "thumb", 6, 3)
+    H.eq({ nil, "full" }, { hl, status })
+    H.eq(2, player.stats().playing)
+    H.eq(0, count(commands(), "^a=d"))
+    -- the first one leaves the screen; the next time the third is wanted anew, it takes its place
+    screen[k1], screen[k3] = nil, nil
+    player.retry_errors()
+    hl, status = play(apng, "thumb", 6, 3)
+    H.ok(hl, "the third one plays")
+    H.eq("playing", status)
+    H.eq(2, player.stats().playing)
+    H.eq(1, count(commands(), "^a=d"))
+    H.eq(nil, (player.want(gif, "thumb", 6, 3, changed)), "the first one is gone from the terminal")
+  end)
+
+  H.it("plays every animation on screen in the inline view, wherever the cursor is", function()
+    fresh()
+    vim.o.columns, vim.o.lines = 120, 60 -- room for all of the file with its thumbnails
     local dir = T.project_copy(T.root .. "/tests/fixtures/anim-project")
     local buf = open(dir .. "/src/anims.ts")
     api.nvim_win_set_cursor(0, { 1, 0 })
     require("image_preview").inline("on")
     H.wait(function()
+      return player.stats().playing == 4 and count(commands(), "^a=a,.*s=3,v=1$") == 4
+    end, "the four animations")
+    -- the images the terminal was told to play
+    local playing = {}
+    for _, c in ipairs(commands()) do
+      local id = c:match("^a=a,q=2,i=(%d+),s=3")
+      if id then
+        playing["ImagePreviewId" .. id] = true
+      end
+    end
+    H.wait(function()
       local m = marks(buf)
-      return m[3] and #image_hls(m[3][1]) == 1 and m[4] and #image_hls(m[4][1]) == 1 and m[5] and #image_hls(m[5][1]) == 1 and m[6] and #image_hls(m[6][1]) == 1
-    end, "the thumbnails")
+      local on_nine = image_hls(m[9][1])
+      return playing[image_hls(m[3][1])[1]] and playing[image_hls(m[4][1])[1]] and playing[image_hls(m[5][1])[1]] and playing[on_nine[1]] and playing[on_nine[2]]
+    end, "the animations to be drawn")
     local m = marks(buf)
     -- every animation says that it is one; the still does not
     H.match("▶ 4$", text_of(m[3][1]))
     H.match("▶ 4$", text_of(m[4][1]))
     H.match("▶ 4$", text_of(m[5][1]))
+    H.match("▶ 4 .*▶ 13$", text_of(m[9][1]))
     H.ok(not text_of(m[6][1]):find("▶", 1, true))
-    -- nothing plays while the cursor is elsewhere
-    H.eq(0, count(commands(), "^a=f"))
-    H.eq(0, player._count())
-    local still = image_hls(m[3][1])[1]
+    -- the same GIF twice on screen is one animation in the terminal
+    H.eq(image_hls(m[3][1])[1], image_hls(m[9][1])[1])
+    -- 3 + 3 + 3 + 12 further frames
+    H.eq(21, count(commands(), "^a=f"))
 
-    api.nvim_win_set_cursor(0, { 3, 0 })
-    vim.cmd("doautocmd CursorMoved")
-    H.wait(function()
-      local hl = image_hls(marks(buf)[3][1])[1]
-      return hl and hl ~= still
-    end, "the animation on line 3")
-    local cmds = commands()
-    H.eq(3, count(cmds, "^a=f"))
-    H.eq(1, count(cmds, "^a=a,.*s=3,v=1$"))
-    H.eq(1, player._count())
-    -- same cells, another image
-    H.eq(text_of(m[3][1]), text_of(marks(buf)[3][1]))
-    -- the other lines keep their stills
-    H.eq(image_hls(m[4][1]), image_hls(marks(buf)[4][1]))
-
-    -- moving within the line changes nothing
+    -- moving the cursor changes nothing
     local before = #commands()
-    api.nvim_win_set_cursor(0, { 3, 10 })
+    api.nvim_win_set_cursor(0, { 2, 0 })
     vim.cmd("doautocmd CursorMoved")
     vim.wait(150)
     H.eq(before, #commands())
+    H.eq(image_hls(m[3][1]), image_hls(marks(buf)[3][1]))
 
-    -- on to an animated PNG: the GIF goes back to its first frame and its frames are freed
-    api.nvim_win_set_cursor(0, { 5, 0 })
-    vim.cmd("doautocmd CursorMoved")
-    H.wait(function()
-      local now = marks(buf)
-      return image_hls(now[3][1])[1] == still and image_hls(now[5][1])[1] ~= image_hls(m[5][1])[1]
-    end, "the animation on line 5")
-    H.eq(1, count(commands(), "^a=d,"))
-    H.eq(1, player._count())
-
-    -- a still image: nothing plays
-    api.nvim_win_set_cursor(0, { 6, 0 })
-    vim.cmd("doautocmd CursorMoved")
-    H.wait(function()
-      return player._count() == 0
-    end, "the animation to stop")
-    H.eq(2, count(commands(), "^a=d,"))
-    H.eq(image_hls(m[5][1]), image_hls(marks(buf)[5][1]))
-
-    -- two animations on one line both play
-    api.nvim_win_set_cursor(0, { 9, 0 })
-    vim.cmd("doautocmd CursorMoved")
-    H.wait(function()
-      return player._count() == 2 and count(commands(), "^a=a,.*s=3") == 4
-    end, "both animations on line 9")
-
-    -- the buffer leaves its window: what played stops
+    -- the buffer leaves its window: the animations stay for a while, then go
     vim.cmd("enew")
-    H.eq(0, player._count())
+    player._sweep((vim.uv or vim.loop).now() + 1000)
+    H.eq(4, player.stats().playing)
+    player._sweep((vim.uv or vim.loop).now() + player.idle_ms + 1)
+    H.eq(0, player.stats().playing)
+    H.eq(4, count(commands(), "^a=d,"))
+    -- and come back with the buffer
     vim.cmd("buffer " .. buf)
     H.wait(function()
-      return player._count() == 2
+      return player.stats().playing == 4
     end, "the animations to come back with the buffer")
-
     require("image_preview").inline("off")
-    H.eq(0, player._count())
   end)
 
-  H.it("does not play when animation is turned off", function()
-    T.fresh({ animation = { enabled = false } })
+  H.it("plays only what is in the window, not what is scrolled away", function()
+    fresh()
+    local dir = T.project_copy(T.root .. "/tests/fixtures/anim-project")
+    -- the animations far down, below a screen of other lines
+    local path = dir .. "/src/far.ts"
+    local lines = {}
+    for i = 1, 200 do
+      lines[i] = ("const n%d = %d;"):format(i, i)
+    end
+    lines[150] = ('const far = "http://127.0.0.1:%d/spin.gif";'):format(T.port())
+    vim.fn.writefile(lines, path)
+    vim.o.lines = 30
+    local buf = open(path)
+    require("image_preview").setup({ inline = { margin = 200 } }) -- loaded, though not on screen
+    require("image_preview").inline("on")
+    H.wait(function()
+      local m = marks(buf)
+      return m[150] and #image_hls(m[150][1]) == 1
+    end, "the thumbnail far down")
+    vim.wait(100)
+    H.eq(0, player.stats().known)
+    H.eq(0, count(commands(), "^a=f"))
+    -- scroll to it
+    api.nvim_win_set_cursor(0, { 150, 0 })
+    vim.cmd("normal! zz")
+    vim.cmd("doautocmd WinScrolled")
+    H.wait(function()
+      return player.stats().playing == 1
+    end, "the animation once it is in the window")
+    require("image_preview").inline("off")
+  end)
+
+  H.it("does not play when animation is turned off, and marks the image so", function()
+    fresh({ animation = { enabled = false } })
     local dir = T.project_copy(T.root .. "/tests/fixtures/anim-project")
     local buf = open(dir .. "/src/anims.ts")
-    api.nvim_win_set_cursor(0, { 3, 0 })
     require("image_preview").inline("on")
     H.wait(function()
       local m = marks(buf)
@@ -346,82 +462,122 @@ H.describe("animated images", function()
     end, "the thumbnail")
     vim.wait(200)
     H.eq(0, count(commands(), "^a=f"))
-    H.match("▶ 4$", text_of(marks(buf)[3][1]))
+    H.match("⏸ 4$", text_of(marks(buf)[3][1]))
     require("image_preview").inline("off")
   end)
 
-  H.it("shows the first frame when the frames cannot be made", function()
-    T.fresh()
+  H.it("shows the first frame, marked, when the frames cannot be made", function()
+    fresh()
+    -- as on a machine without ImageMagick; these PNGs are shown as they are
+    local magick = fetch._magick
+    fetch._magick = false
     local dir = T.project_copy(T.root .. "/tests/fixtures/anim-project")
-    local buf = open(dir .. "/src/anims.ts")
-    api.nvim_win_set_cursor(0, { 1, 0 })
+    local path = dir .. "/src/only-apng.ts"
+    vim.fn.writefile({ ('const a = "http://127.0.0.1:%d/spin-apng.png";'):format(T.port()) }, path)
+    local buf = open(path)
     require("image_preview").inline("on")
     H.wait(function()
       local m = marks(buf)
-      return m[5] and #image_hls(m[5][1]) == 1
-    end, "the thumbnail")
-    local still = image_hls(marks(buf)[5][1])[1]
-    -- as on a machine without ImageMagick
-    local magick = fetch._magick
-    fetch._magick = false
-    api.nvim_win_set_cursor(0, { 5, 0 })
-    vim.cmd("doautocmd CursorMoved")
-    vim.wait(300)
+      return m[1] and #image_hls(m[1][1]) == 1 and text_of(m[1][1]):find("⏸ 4", 1, true)
+    end, "the still, marked as not playing")
     fetch._magick = magick
-    H.eq(still, image_hls(marks(buf)[5][1])[1])
     H.eq(0, count(commands(), "^a=f"))
-    H.eq(0, player._count())
+    H.eq(0, player.stats().playing)
+    -- :ImgInline refresh tries again
+    require("image_preview").inline("refresh")
+    H.wait(function()
+      return player.stats().playing == 1
+    end, "the animation after a refresh")
+    H.wait(function()
+      return text_of(marks(buf)[1][1]):find("▶ 4", 1, true)
+    end, "the mark to change")
     require("image_preview").inline("off")
   end)
 
-  H.it("plays the large preview in the tree and says how many frames there are", function()
+  H.it("plays in the tree: the large preview, the grid, and the thumbnails in the rows", function()
     for _, st in pairs(tree._states) do
       tree._close(st)
     end
     vim.cmd("silent! %bwipeout!")
-    T.fresh()
+    fresh()
+    vim.o.columns, vim.o.lines = 120, 40
     local dir = T.project_copy(T.root .. "/tests/fixtures/anim-project")
     local st = tree.open(dir)
     H.wait(function()
-      return st.nodes and #st.nodes > 0 and not st.loading
+      return st.nodes and #st.nodes > 0 and not st.scanning
     end, "the tree")
-    -- open everything and go to the animated PNG
     api.nvim_set_current_win(st.tree_win)
     vim.cmd("normal E")
-    local row
-    H.wait(function()
-      for i, l in ipairs(api.nvim_buf_get_lines(st.tree_buf, 0, -1, false)) do
-        if l:find("sticker", 1, true) then
-          row = i
-          return true
+    local function row_of(text)
+      local row
+      H.wait(function()
+        for i, l in ipairs(api.nvim_buf_get_lines(st.tree_buf, 0, -1, false)) do
+          if l:find(text, 1, true) then
+            row = i
+            return true
+          end
+        end
+      end, "the row of " .. text)
+      return row
+    end
+    local function preview_hls()
+      local used = {}
+      for _, m in ipairs(api.nvim_buf_get_extmarks(st.prev_buf, tree.preview_ns, 0, -1, { details = true })) do
+        if (m[4].hl_group or ""):match("^ImagePreviewId") then
+          used[m[4].hl_group] = true
         end
       end
-    end, "the row of the animated PNG")
-    api.nvim_win_set_cursor(st.tree_win, { row, 0 })
+      return used
+    end
+
+    -- the large preview of the animated PNG
+    api.nvim_win_set_cursor(st.tree_win, { row_of("sticker"), 0 })
     tree._render_preview(st)
     H.wait(function()
-      return st.playing and st.playing.handle.hl
+      tree._render_preview(st)
+      return player.stats().playing == 1
     end, "the preview to play")
     tree._render_preview(st)
     local text = table.concat(api.nvim_buf_get_lines(st.prev_buf, 0, -1, false), "\n")
     H.match("APNG · 4 frames", text)
-    local used = {}
-    for _, m in ipairs(api.nvim_buf_get_extmarks(st.prev_buf, tree.preview_ns, 0, -1, { details = true })) do
-      used[m[4].hl_group or ""] = true
-    end
-    H.ok(used[st.playing.handle.hl], "the preview is drawn with the animation")
-    H.eq(1, count(commands(), "^a=a,.*s=3,v=1$"))
-    H.eq(1, player._count())
+    local used = vim.tbl_keys(preview_hls())
+    H.eq(1, #used)
+    local id = used[1]:match("%d+$")
+    H.eq(1, count(commands(), "^a=a,q=2,i=" .. id .. ",s=3,v=1$"))
 
-    -- another row: it stops
-    for i, l in ipairs(api.nvim_buf_get_lines(st.tree_buf, 0, -1, false)) do
-      if l:find("still", 1, true) then
-        row = i
+    -- a still image: nothing new plays
+    api.nvim_win_set_cursor(st.tree_win, { row_of("still"), 0 })
+    tree._render_preview(st)
+    H.eq(1, player.stats().known)
+
+    -- the grid of a file: every animation in it plays
+    api.nvim_win_set_cursor(st.tree_win, { row_of("anims.ts"), 0 })
+    H.wait(function()
+      tree._render_preview(st)
+      return player.stats().playing == 1 + 4
+    end, "the grid to play")
+
+    -- thumbnails in the rows of the tree
+    tree._toggle_thumbs(st)
+    H.wait(function()
+      tree._render_tree(st)
+      return count(commands(), "^a=a,.*s=3,v=1$") == 1 + 4 and st.moving_tree and vim.tbl_count(st.moving_tree) == 4
+    end, "the rows to play")
+    tree._render_tree(st)
+    local playing = {}
+    for _, c in ipairs(commands()) do
+      local i = c:match("^a=a,q=2,i=(%d+),s=3")
+      if i then
+        playing["ImagePreviewId" .. i] = true
       end
     end
-    api.nvim_win_set_cursor(st.tree_win, { row, 0 })
-    tree._render_preview(st)
-    H.eq(0, player._count())
+    local seen = 0
+    for _, m in ipairs(api.nvim_buf_get_extmarks(st.tree_buf, tree.ns, 0, -1, { details = true })) do
+      if playing[m[4].hl_group or ""] then
+        seen = seen + 1
+      end
+    end
+    H.eq(5, seen, "five rows (the GIF twice) are drawn with an animation")
     tree._close(st)
   end)
 

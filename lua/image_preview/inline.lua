@@ -41,22 +41,23 @@ end
 local listener
 local global_group
 
--- at most this many animations on one line play at the same time
-local MAX_PLAYING = 4
-
 local function leading_width(line)
   local ws = line:match("^%s*") or ""
   return vim.fn.strdisplaywidth(ws)
 end
 
 --- Lines of `buf` that are on screen in some window, widened by the margin.
-local function wanted_ranges(buf)
-  local margin = config.options.inline.margin
+local function wanted_ranges(buf, margin)
+  margin = margin or config.options.inline.margin
   local ranges = {}
   for _, win in ipairs(vim.fn.win_findbuf(buf)) do
     if api.nvim_win_is_valid(win) then
       local top = vim.fn.line("w0", win)
       local bot = vim.fn.line("w$", win)
+      if bot < top then
+        -- not drawn yet since it changed: at most a window full of lines
+        bot = top + api.nvim_win_get_height(win) - 1
+      end
       ranges[#ranges + 1] = { top - margin, bot + margin }
     end
   end
@@ -76,7 +77,7 @@ end
 --- nil when nothing is to be shown for it: a uuid that is not an image, or
 --- one we do not know about yet.
 ---@return table[]|nil chunks, boolean|nil drawn
-local function block(match, entry, rows, max_cols, want, held, playing)
+local function block(match, entry, rows, max_cols, want, held, anim_hl)
   if entry and entry.status == "missing" then
     return nil
   end
@@ -98,7 +99,7 @@ local function block(match, entry, rows, max_cols, want, held, playing)
     held[p.key] = true
     -- an animation that is playing is another image in the terminal, of
     -- the same size in cells: only the highlight group differs
-    local hl = playing and playing.hl or p.hl
+    local hl = anim_hl or p.hl
     local blank = { string.rep(" ", p.cols) }
     for r = 1, rows do
       out[r] = p.lines[r] and { p.lines[r], hl } or blank
@@ -203,11 +204,11 @@ local function render(buf)
   local held, nth = {}, {}
   st.held = held -- the images this buffer has on screen (see images.add_holder)
   st.fired = st.fired or {}
-  -- Animations play on the cursor's line, in the window the cursor is in.
-  local play_lnum = draw and config.options.animation.enabled ~= false and api.nvim_get_current_buf() == buf and api.nvim_win_get_cursor(0)[1] or nil
-  local was_playing = st.playing or {}
-  local playing, playing_n = {}, 0
-  st.anim_lines = {}
+  -- Animations play while their line is in a window (the margin around it
+  -- does not count: what is not seen need not move).
+  local seen = wanted_ranges(buf, 0)
+  local moving = {}
+  st.moving = moving -- the animations this buffer has on screen (see player.add_holder)
   local file = api.nvim_buf_get_name(buf)
   for _, item in ipairs(items) do
     local virt_lines = {}
@@ -240,34 +241,23 @@ local function render(buf)
           loader.announce(st.fired, m.key .. "\n" .. nth[m.key], entry.image, { buf = buf, file = file ~= "" and file or nil, lnum = item.lnum })
         end
         local moves = entry and entry.status == "ready" and entry.image.anim or nil
-        local handle
-        if moves then
-          st.anim_lines[item.lnum] = true
-          if want and item.lnum == play_lnum and playing_n < MAX_PLAYING and player.playable(entry.image) then
-            local place = m.key .. "\n" .. nth[m.key]
-            handle = was_playing[place]
-            if not handle or handle.stopped then
-              local cols, rows = loader.fit(entry.image, opts.max_cols, opts.rows)
-              handle = player.play(entry.image, "thumb", cols, rows, function()
-                if state[buf] then
-                  state[buf].soon.call()
-                end
-              end)
-            end
-            if handle then
-              playing[place] = handle
-              playing_n = playing_n + 1
-            end
-          end
+        local anim_hl, anim_status
+        if moves and want and in_ranges(seen, item.lnum) and player.playable(entry.image) then
+          local cols, rows = loader.fit(entry.image, opts.max_cols, opts.rows)
+          moving[player.key(entry.image, "thumb", cols, rows)] = true
+          anim_hl, anim_status = player.want(entry.image, "thumb", cols, rows, st.on_anim)
         end
-        local b, drawn = block(m, entry, opts.rows, opts.max_cols, want, held, handle)
+        local b, drawn = block(m, entry, opts.rows, opts.max_cols, want, held, anim_hl)
         if b then
           blocks[#blocks + 1] = b
           any_drawn = any_drawn or drawn
         end
         if moves and b then
-          -- says that this one moves, and how many frames it has
-          local text = ("▶ %d"):format(moves.frames)
+          -- says that this one is an animation and how many frames it has;
+          -- the other sign when it cannot play (turned off, no room, frames
+          -- could not be made)
+          local stays = not player.playable(entry.image) or anim_status == "full" or anim_status == "failed"
+          local text = ("%s %d"):format(stays and "⏸" or "▶", moves.frames)
           local mark = {}
           for r = 1, opts.rows do
             mark[r] = r == 1 and { text, "Comment" } or { string.rep(" ", util.width(text)) }
@@ -306,15 +296,6 @@ local function render(buf)
     end
   end
 
-  -- what played before and should not any more (the cursor left its line)
-  for place, handle in pairs(was_playing) do
-    if playing[place] ~= handle then
-      player.stop(handle)
-    end
-  end
-  st.playing = playing
-  st.seen_lnum = play_lnum
-
   if not draw then
     util.warn_once("this terminal is not known to draw images; see :checkhealth image_preview")
   end
@@ -331,6 +312,17 @@ local function visible_buffers()
   end
   return out
 end
+
+-- the animations that are on screen keep playing
+player.add_holder(function()
+  local moving = {}
+  for _, buf in ipairs(visible_buffers()) do
+    for key in pairs(state[buf].moving or {}) do
+      moving[key] = true
+    end
+  end
+  return moving
+end)
 
 -- what is on screen must stay in the terminal
 require("image_preview.images").add_holder(function()
@@ -356,30 +348,6 @@ local function setup_global()
       end
       for _, buf in ipairs(visible_buffers()) do
         state[buf].soon.call()
-      end
-    end,
-  })
-  -- an animation plays while the cursor is on its line
-  api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "WinEnter", "BufEnter" }, {
-    group = global_group,
-    callback = function()
-      local cur = api.nvim_get_current_buf()
-      for buf, st in pairs(state) do
-        if #vim.fn.win_findbuf(buf) == 0 then
-          -- not in any window any more: nothing of it is drawn again, so stop here
-          for _, handle in pairs(st.playing or {}) do
-            player.stop(handle)
-          end
-          st.playing, st.seen_lnum = {}, nil
-        else
-          local lnum = buf == cur and api.nvim_win_get_cursor(0)[1] or nil
-          if st.seen_lnum ~= lnum then
-            st.seen_lnum = lnum
-            if next(st.playing or {}) or (lnum and st.anim_lines and st.anim_lines[lnum]) then
-              st.soon.call()
-            end
-          end
-        end
       end
     end,
   })
@@ -414,6 +382,11 @@ function M.enable(buf)
       render(buf)
     end),
   }
+  st.on_anim = function()
+    if state[buf] == st then
+      st.soon.call()
+    end
+  end
   state[buf] = st
   api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "InsertLeave" }, {
     group = group,
@@ -442,9 +415,6 @@ function M.disable(buf)
   state[buf] = nil
   st.soon.close()
   st.edited.close()
-  for _, handle in pairs(st.playing or {}) do
-    player.stop(handle)
-  end
   pcall(api.nvim_del_augroup_by_id, st.group)
   if api.nvim_buf_is_valid(buf) then
     api.nvim_buf_clear_namespace(buf, ns, 0, -1)
@@ -472,6 +442,7 @@ end
 function M.refresh(buf)
   buf = (buf == nil or buf == 0) and api.nvim_get_current_buf() or buf
   loader.retry_errors()
+  player.retry_errors()
   if package.loaded["image_preview.refs"] then
     require("image_preview.refs").reset(buf)
     require("image_preview.index").refresh()

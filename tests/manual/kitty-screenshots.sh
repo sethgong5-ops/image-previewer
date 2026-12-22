@@ -96,16 +96,16 @@ keys 'q' 1
 keys ':ImgTree .\r' 4; keys 'j\r' 2; keys 'jjjj' 3; keys ':echo ""\r' 1;                                  shot refs-tree
 keys 'gg/constants.ts\r' 1; keys '\r' 2; keys '\t' 3; keys ':echo ""\r' 1;                                shot refs-tree-thumbs
 keys 'q' 1
-# Animations. Two screenshots a moment apart: the image on the cursor's line
-# must differ between them, the rest of the screen must not.
+# Animations. Two screenshots a moment apart: every animated image on screen
+# must differ between them, wherever the cursor is; with animation turned
+# off nothing may differ.
 moved() { echo "$1: $(compare -metric AE "$out/$1-1.png" "$out/$1-2.png" null: 2>&1) pixels changed between the two screenshots"; }
-keys ":cd $work/animproj\r:edit src/anims.ts\r:ImgInline\r" 5; keys ':echo ""\r' 1; shot anim-none-1; sleep 0.5; shot anim-none-2; moved anim-none
-keys ':3\r' 2; keys ':echo ""\r' 1; shot anim-gif-1; sleep 0.5; shot anim-gif-2; moved anim-gif
-keys ':4\r' 2; keys ':echo ""\r' 1; shot anim-webp-1; sleep 0.5; shot anim-webp-2; moved anim-webp
-keys ':5\r' 2; keys ':echo ""\r' 1; shot anim-apng-1; sleep 0.3; shot anim-apng-2; moved anim-apng
-keys ':9\r' 2; keys ':echo ""\r' 1; shot anim-pair-1; sleep 0.3; shot anim-pair-2; moved anim-pair
-keys ':6\r' 2; keys ':echo ""\r' 1; shot anim-still-1; sleep 0.5; shot anim-still-2; moved anim-still
+keys ":cd $work/animproj\r:edit src/anims.ts\r:ImgInline\r" 6; keys ':echo ""\r' 1; shot anim-inline-1; sleep 0.3; shot anim-inline-2; moved anim-inline
+keys ':lua require("image_preview").setup({ animation = { enabled = false } })\r:ImgInline refresh\r' 3; keys ':echo ""\r' 1; shot anim-off-1; sleep 0.5; shot anim-off-2; moved anim-off
+keys ':lua require("image_preview").setup({ animation = { enabled = true } })\r:ImgInline refresh\r' 3
 keys ':ImgTree .\r' 4; keys 'E' 2; keys '/sticker\r' 3; keys ':echo ""\r' 1; shot anim-tree-1; sleep 0.3; shot anim-tree-2; moved anim-tree
 keys '/still\r' 3; keys ':echo ""\r' 1; shot anim-tree-still-1; sleep 0.5; shot anim-tree-still-2; moved anim-tree-still
+keys '/anims.ts\r' 4; keys ':echo ""\r' 1; shot anim-grid-1; sleep 0.3; shot anim-grid-2; moved anim-grid
+keys '\t' 4; keys ':echo ""\r' 1; shot anim-rows-1; sleep 0.3; shot anim-rows-2; moved anim-rows
 keys 'q' 1
 keys ':qa!\r' 1

@@ -33,7 +33,7 @@ local function pump()
         running = running - 1
         local msg = vim.trim(table.concat(stderr, "\n"))
         local out = vim.trim(table.concat(stdout, "\n"))
-        vim.schedule(function()
+        util.one_per_turn(function()
           job.cb(code, msg, out)
           pump()
         end)
@@ -348,15 +348,35 @@ end
 
 local framing = {} ---@type table<string, function[]>
 
+-- animated PNGs waiting to be taken apart, one at a time
+local splitting = {} ---@type (fun(next_file: fun()))[]
+local split_busy = false
+
+local function split_next()
+  if split_busy then
+    return
+  end
+  local job = table.remove(splitting, 1)
+  if not job then
+    return
+  end
+  split_busy = true
+  job(function()
+    split_busy = false
+    vim.defer_fn(split_next, 1)
+  end)
+end
+
 --- How an animation is cut down to what the limits allow.
 ---@param image image_preview.Image
 ---@param w integer pixel box
 ---@param h integer
+---@param max_frames integer|nil  default: animation.max_frames
 ---@return integer step, integer w, integer h, integer[] delays
-function M.frame_plan(image, w, h)
+function M.frame_plan(image, w, h, max_frames)
   local o = config.options.animation
   local a = image.anim
-  local step = math.max(1, math.ceil(a.frames / math.max(1, o.max_frames)))
+  local step = math.max(1, math.ceil(a.frames / math.max(1, max_frames or o.max_frames)))
   local delays = {}
   for i = 1, a.frames, step do
     local d = 0
@@ -450,13 +470,14 @@ M._apng_cmd = apng_cmd
 ---@param w integer
 ---@param h integer
 ---@param cb fun(err: string|nil, frames: { paths: string[], delays: integer[] }|nil)
-function M.frames(image, w, h, cb)
+---@param max_frames integer|nil  thin out to at most this many; default: animation.max_frames
+function M.frames(image, w, h, cb, max_frames)
   local a = image.anim
   if not a then
     return cb("not an animation")
   end
   local step, delays
-  step, w, h, delays = M.frame_plan(image, w, h)
+  step, w, h, delays = M.frame_plan(image, w, h, max_frames)
   local n = #delays
   local prefix = frame_prefix(image.url, w, h, step)
   local function result()
@@ -492,48 +513,71 @@ function M.frames(image, w, h, cb)
     end
   end
   ensure_dir()
-  local cmd
-  if a.format == "apng" then
-    local bytes = util.read_file(image.orig.path)
-    local info = bytes and anim.apng(bytes)
-    if not info or #info.frames ~= a.frames then
-      return finish("could not read the animation")
-    end
-    for k = 1, #info.frames do
-      temp[k] = ("%s.part%d-%04d.png"):format(prefix, uv.os_getpid(), k)
-      local f = io.open(temp[k], "wb")
-      if not f then
-        return finish("cache: cannot write")
-      end
-      f:write(anim.apng_frame(bytes, info, k))
-      f:close()
-    end
-    cmd = apng_cmd(magick, info, temp, step, w, h, prefix)
-  else
-    local part = ("%s.part%d"):format(prefix, uv.os_getpid())
-    cmd = coalesce_cmd(magick, a.format, image.orig.path, a.frames, step, w, h, part)
-    for i = 1, n do
-      temp[i] = ("%s-%04d.png"):format(part, (i - 1) * step)
-    end
-    rename = true
+  local function convert(cmd)
+    M._stats.conversions = M._stats.conversions + 1
+    M._stats.animations = M._stats.animations + 1
+    run(cmd, function(code, stderr)
+      M._frames_done(code, stderr, prefix, n, temp, rename, finish)
+    end)
   end
-  M._stats.conversions = M._stats.conversions + 1
-  run(cmd, function(code, stderr)
-    if code == 0 and rename then
-      for i = 1, n do
-        os.rename(temp[i], ("%s-%04d.png"):format(prefix, i - 1))
+  if a.format == "apng" then
+    -- Taking the file apart happens here, in Neovim: a few frames at a
+    -- time, and one file after the other, so that nothing stalls.
+    table.insert(splitting, function(next_file)
+      local bytes = util.read_file(image.orig.path)
+      local info = bytes and anim.apng(bytes)
+      if not info or #info.frames ~= a.frames then
+        finish("could not read the animation")
+        return next_file()
       end
+      local k = 1
+      local function some()
+        local start = uv.hrtime()
+        while k <= #info.frames do
+          temp[k] = ("%s.part%d-%04d.png"):format(prefix, uv.os_getpid(), k)
+          local f = io.open(temp[k], "wb")
+          if not f then
+            finish("cache: cannot write")
+            return next_file()
+          end
+          f:write(anim.apng_frame(bytes, info, k))
+          f:close()
+          k = k + 1
+          if k <= #info.frames and (uv.hrtime() - start) / 1e6 > 5 then
+            return vim.defer_fn(some, 1)
+          end
+        end
+        convert(apng_cmd(magick, info, temp, step, w, h, prefix))
+        next_file()
+      end
+      some()
+    end)
+    return split_next()
+  end
+  local part = ("%s.part%d"):format(prefix, uv.os_getpid())
+  for i = 1, n do
+    temp[i] = ("%s-%04d.png"):format(part, (i - 1) * step)
+  end
+  rename = true
+  convert(coalesce_cmd(magick, a.format, image.orig.path, a.frames, step, w, h, part))
+end
+
+--- After ImageMagick ran: put the frames under their names and say so.
+function M._frames_done(code, stderr, prefix, n, temp, rename, finish)
+  if code == 0 and rename then
+    for i = 1, n do
+      os.rename(temp[i], ("%s-%04d.png"):format(prefix, i - 1))
     end
-    if code ~= 0 or not frame_paths(prefix, n) then
-      return finish("convert: " .. short_error(stderr, code))
-    end
-    local f = io.open(prefix .. ".ok", "w")
-    if f then
-      f:write(tostring(n))
-      f:close()
-    end
-    finish(nil)
-  end)
+  end
+  if code ~= 0 or not frame_paths(prefix, n) then
+    return finish("convert: " .. short_error(stderr, code))
+  end
+  local f = io.open(prefix .. ".ok", "w")
+  if f then
+    f:write(tostring(n))
+    f:close()
+  end
+  finish(nil)
 end
 
 -- ---------------------------------------------------------------------------
@@ -652,7 +696,7 @@ function M.clear_cache()
   return n
 end
 
-M._stats = { downloads = 0, conversions = 0 }
+M._stats = { downloads = 0, conversions = 0, animations = 0 }
 
 --- Forget remembered winners in memory, as a new session would (for tests).
 function M._forget()

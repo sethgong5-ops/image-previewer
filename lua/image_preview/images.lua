@@ -87,6 +87,11 @@ local function send_frames(p, from)
     end
   end
   write(kitty.animate(p.id, a.delays[1]))
+  local done = p.on_sent
+  p.on_sent = nil
+  if done then
+    vim.schedule(done)
+  end
 end
 
 local function send(p)
@@ -109,6 +114,11 @@ end
 
 local function drop(p)
   by_key[p.key] = nil
+  if p.on_sent then
+    -- an animation dropped while its frames were still being sent
+    vim.schedule(p.on_sent)
+    p.on_sent = nil
+  end
   free_ids[#free_ids + 1] = p.id
   local s = kitty.delete(p.id)
   term.write(term.in_tmux() and kitty.wrap_tmux(s) or s)
@@ -246,14 +256,18 @@ end
 ---@param delays integer[] milliseconds each frame is shown
 ---@param cols integer
 ---@param rows integer
+---@param on_sent fun()|nil  called once everything was written to the terminal
 ---@return image_preview.Placement
-function M.acquire_animation(paths, delays, cols, rows)
+function M.acquire_animation(paths, delays, cols, rows, on_sent)
   cols = math.max(1, math.min(cols, kitty.max_cells))
   rows = math.max(1, math.min(rows, kitty.max_cells))
   local key = ("anim|%s|%d|%dx%d"):format(paths[1], #paths, cols, rows)
   local p = by_key[key]
   if p then
     p.refs = p.refs + 1
+    if on_sent then
+      vim.schedule(on_sent)
+    end
     return p
   end
   local id = new_id()
@@ -268,6 +282,7 @@ function M.acquire_animation(paths, delays, cols, rows)
     big = false,
     anim = { paths = paths, delays = delays },
     refs = 1,
+    on_sent = on_sent,
   }
   by_key[key] = p
   set_hl(p)

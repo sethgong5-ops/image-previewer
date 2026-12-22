@@ -91,6 +91,41 @@ function M.debounce(ms, fn)
   return wrapped
 end
 
+local turns, turn_timer, turn_busy = {}, nil, false
+
+--- Run `fn` soon, but never two such functions in the same turn of the
+--- event loop. When several things finish at the same moment (six
+--- conversions, say), handling them back to back would hold up typing and
+--- redrawing for as long as all of them take together.
+---@param fn fun()
+function M.one_per_turn(fn)
+  turns[#turns + 1] = fn
+  if turn_timer then
+    return
+  end
+  turn_timer = M.uv.new_timer()
+  turn_timer:start(0, 1, function()
+    if turn_busy then
+      return
+    end
+    local f = table.remove(turns, 1)
+    if not f then
+      turn_timer:stop()
+      turn_timer:close()
+      turn_timer = nil
+      return
+    end
+    turn_busy = true
+    vim.schedule(function()
+      local ok, err = pcall(f)
+      turn_busy = false
+      if not ok then
+        vim.notify("image_preview: " .. tostring(err), vim.log.levels.ERROR)
+      end
+    end)
+  end)
+end
+
 ---@param path string
 ---@return string|nil
 function M.read_file(path, max)
