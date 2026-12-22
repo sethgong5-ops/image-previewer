@@ -78,6 +78,9 @@ function M.fresh(opts)
   config.reset()
   config.setup(opts)
   require("image_preview.loader").reset()
+  -- an index left by an earlier test must not save itself into the new cache
+  require("image_preview.index").reset()
+  require("image_preview.player").reset()
   require("image_preview.images")._reset(0x010000)
   local fetch = require("image_preview.fetch")
   fetch._stats.downloads, fetch._stats.conversions = 0, 0

@@ -11,6 +11,7 @@
 local config = require("image_preview.config")
 local index = require("image_preview.index")
 local loader = require("image_preview.loader")
+local player = require("image_preview.player")
 local term = require("image_preview.term")
 local util = require("image_preview.util")
 
@@ -623,6 +624,13 @@ local function render_tree(st)
   winbar(st)
 end
 
+local function stop_playing(st)
+  if st.playing then
+    player.stop(st.playing.handle)
+    st.playing = nil
+  end
+end
+
 local function current_node(st)
   if not (st.nodes and st.tree_win and api.nvim_win_is_valid(st.tree_win)) then
     return nil
@@ -646,6 +654,7 @@ local function render_preview(st)
   local draw = term.enabled()
   local held = {}
   st.held_prev = held
+  local keep_playing, play_error = false, nil
   local function rel(path)
     return path:sub(1, #st.dir + 1) == st.dir .. "/" and path:sub(#st.dir + 2) or vim.fn.fnamemodify(path, ":~:.")
   end
@@ -667,13 +676,34 @@ local function render_preview(st)
         local max_cols = math.max(o.thumb_cols, math.ceil(entry.image.width * 2 / cw))
         local max_rows = math.max(o.thumb_rows, math.ceil(entry.image.height * 2 / ch))
         local p = loader.place(entry.image, math.max(4, math.min(W - 2, max_cols)), math.max(2, math.min(H - 7, max_rows)), true)
+        local hl = p.hl
+        if player.playable(entry.image) then
+          -- the large picture of an animation plays
+          local id = ("%s|%dx%d"):format(m.key, p.cols, p.rows)
+          if not (st.playing and st.playing.id == id and not st.playing.handle.stopped) then
+            stop_playing(st)
+            local handle = player.play(entry.image, "preview", p.cols, p.rows, function()
+              st.preview_soon.call()
+            end)
+            st.playing = handle and { id = id, handle = handle } or nil
+          end
+          if st.playing then
+            keep_playing = true
+            hl = st.playing.handle.hl or hl
+          else
+            play_error = player.error(entry.image, "preview", p.cols, p.rows)
+          end
+        end
         for r = 1, p.rows do
-          line().add(" ").add(p.lines[r], p.hl)
+          line().add(" ").add(p.lines[r], hl)
         end
         line()
       end
       line().add(" " .. node.name, "Title")
       line().add(" " .. loader.describe(entry.image))
+      if play_error then
+        line().add(" ✗ not playing: " .. play_error, "DiagnosticWarn")
+      end
     elseif entry.status == "error" then
       line().add(" " .. node.name, "Title")
       line().add(" ✗ " .. entry.err, "DiagnosticError")
@@ -734,6 +764,9 @@ local function render_preview(st)
     end
   end
   apply(buf, pns, out)
+  if not keep_playing then
+    stop_playing(st)
+  end
 end
 
 -- ---------------------------------------------------------------------------
@@ -761,6 +794,7 @@ local function open_preview(st)
 end
 
 local function close_preview(st)
+  stop_playing(st)
   if st.prev_win and api.nvim_win_is_valid(st.prev_win) then
     pcall(api.nvim_win_close, st.prev_win, true)
   end
@@ -1006,6 +1040,7 @@ local function close(st)
     return
   end
   st.closed = true
+  stop_playing(st)
   loader.unlisten(st.listener)
   st.preview_soon.close()
   st.tree_soon.close()

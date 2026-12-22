@@ -16,8 +16,9 @@ local M = {}
 ---@field path string
 ---@field key string      identity: file and size in cells
 ---@field big boolean
+---@field anim { paths: string[], delays: integer[] }|nil  an animation: every frame, and how long each is shown
+---@field refs integer|nil  for an animation: how many players use it
 
-local by_key = {} ---@type table<string, image_preview.Placement>
 local next_id
 local free_ids = {} ---@type integer[]  ids of images that were dropped, to be used again
 
@@ -45,6 +46,49 @@ local function set_hl(p)
   vim.api.nvim_set_hl(0, p.hl, { fg = p.id, ctermfg = p.id % 256 })
 end
 
+local by_key = {} ---@type table<string, image_preview.Placement>
+
+local function write(seqs)
+  local tmux = term.in_tmux()
+  -- one write per escape sequence, so that each arrives in one piece
+  for _, s in ipairs(seqs) do
+    term.write(tmux and kitty.wrap_tmux(s) or s)
+  end
+end
+
+--- The further frames of an animation, then the order to play. Frames can
+--- add up to megabytes when their bytes are sent (over SSH), so this is
+--- done a few milliseconds at a time.
+local function send_frames(p, from)
+  local file = term.transfer() == "file"
+  local uv = util.uv
+  local start = uv.hrtime()
+  local a = p.anim
+  local i = from
+  while i <= #a.paths do
+    if file then
+      write(kitty.frame_file(p.id, a.paths[i], a.delays[i]))
+    else
+      local data = util.read_file(a.paths[i])
+      if data then
+        write(kitty.frame_data(p.id, data, a.delays[i]))
+      end
+    end
+    i = i + 1
+    if i <= #a.paths and (uv.hrtime() - start) / 1e6 > 8 then
+      local sent = p.sent
+      vim.defer_fn(function()
+        -- still the same image, and not sent afresh meanwhile?
+        if by_key[p.key] == p and p.sent == sent then
+          send_frames(p, i)
+        end
+      end, 1)
+      return
+    end
+  end
+  write(kitty.animate(p.id, a.delays[1]))
+end
+
 local function send(p)
   local seqs
   if term.transfer() == "file" then
@@ -56,10 +100,10 @@ local function send(p)
     end
     seqs = kitty.transmit_data(p.id, data, p.cols, p.rows)
   end
-  local tmux = term.in_tmux()
-  -- one write per escape sequence, so that each arrives in one piece
-  for _, s in ipairs(seqs) do
-    term.write(tmux and kitty.wrap_tmux(s) or s)
+  write(seqs)
+  if p.anim then
+    p.sent = (p.sent or 0) + 1
+    send_frames(p, 2)
   end
 end
 
@@ -114,7 +158,7 @@ local function evict_small()
   end
   local old = {}
   for key, p in pairs(by_key) do
-    if not p.big and not held[key] and p.frame ~= frame then
+    if not p.big and not p.anim and not held[key] and p.frame ~= frame then
       old[#old + 1] = p
     end
   end
@@ -192,6 +236,55 @@ function M.acquire(path, cols, rows, big)
     end
   end
   return p
+end
+
+--- An animation: the terminal gets every frame and plays them in a loop
+--- from then on. It is drawn like any other image, through the highlight
+--- group and the placeholder text of what is returned. It stays in the
+--- terminal until release() is called as often as this was.
+---@param paths string[]   PNG files, each a whole frame
+---@param delays integer[] milliseconds each frame is shown
+---@param cols integer
+---@param rows integer
+---@return image_preview.Placement
+function M.acquire_animation(paths, delays, cols, rows)
+  cols = math.max(1, math.min(cols, kitty.max_cells))
+  rows = math.max(1, math.min(rows, kitty.max_cells))
+  local key = ("anim|%s|%d|%dx%d"):format(paths[1], #paths, cols, rows)
+  local p = by_key[key]
+  if p then
+    p.refs = p.refs + 1
+    return p
+  end
+  local id = new_id()
+  p = {
+    id = id,
+    hl = "ImagePreviewId" .. id,
+    cols = cols,
+    rows = rows,
+    lines = kitty.placeholder_rows(cols, rows),
+    path = paths[1],
+    key = key,
+    big = false,
+    anim = { paths = paths, delays = delays },
+    refs = 1,
+  }
+  by_key[key] = p
+  set_hl(p)
+  send(p)
+  return p
+end
+
+--- Done with an animation: the terminal forgets all its frames.
+---@param p image_preview.Placement
+function M.release(p)
+  if by_key[p.key] ~= p then
+    return
+  end
+  p.refs = p.refs - 1
+  if p.refs <= 0 then
+    drop(p)
+  end
 end
 
 --- Send everything again: after a colour scheme change wiped the highlight

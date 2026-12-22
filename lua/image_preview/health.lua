@@ -95,6 +95,14 @@ function M.check()
       end
     end
   end
+  local a = config.options.animation or {}
+  if a.enabled == false then
+    info("animation: off (an animated image shows its first frame)")
+  elseif not fetch.magick() then
+    warn("animation: on, but ImageMagick is needed to take an animation apart; animated images show their first frame")
+  else
+    info(("animation: on (the image on the cursor's line and the tree's large preview play; at most %d frames each)"):format(a.max_frames or 0))
+  end
   if config.options.references == false then
     info("references: off (images are only shown where they are written)")
   else

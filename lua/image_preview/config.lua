@@ -45,6 +45,22 @@ M.defaults = {
   -- so that the next start only reads the files that changed.
   index_cache = true,
 
+  -- Animated GIF, WebP and PNG (APNG). The image on the cursor's line and
+  -- the large preview in the tree play, without end, whatever the file says
+  -- about how often to repeat. Everywhere else an animation shows its first
+  -- frame. The terminal plays the frames itself (kitty's animation
+  -- commands); in a terminal that does not know them the first frame stays.
+  animation = {
+    enabled = true,
+    -- An animation with more frames than this is thinned out evenly
+    -- (every second frame, every third, ...), keeping its length.
+    max_frames = 120,
+    -- Upper limit for the pixels of all frames of one animation together,
+    -- in bytes (4 per pixel). A long animation is sent smaller to stay
+    -- under it; the terminal scales it back up.
+    max_bytes = 64 * 1024 * 1024,
+  },
+
   -- Project specific rules, see README. Each entry is an image_preview.Resolver.
   resolvers = {},
   -- The built-in rule: a full http(s) URL whose path ends in one of these.

@@ -40,6 +40,9 @@ LUA
 cp -r "$root/tests/fixtures/usage-project" "$work/usageproj"
 grep -rl PORT "$work/usageproj" | xargs sed -i "s/PORT/$port/g"
 cp "$work/uuidproj/.nvim.lua" "$work/usageproj/.nvim.lua"
+# animated images: GIF, WebP and APNG
+cp -r "$root/tests/fixtures/anim-project" "$work/animproj"
+grep -rl PORT "$work/animproj" | xargs sed -i "s/PORT/$port/g"
 cat > "$work/init.lua" <<LUA
 vim.opt.runtimepath:prepend("$root")
 vim.o.termguicolors = true
@@ -92,5 +95,17 @@ keys ':12\r:ImgGroup\r' 4; keys ':echo ""\r' 1;                                 
 keys 'q' 1
 keys ':ImgTree .\r' 4; keys 'j\r' 2; keys 'jjjj' 3; keys ':echo ""\r' 1;                                  shot refs-tree
 keys 'gg/constants.ts\r' 1; keys '\r' 2; keys '\t' 3; keys ':echo ""\r' 1;                                shot refs-tree-thumbs
+keys 'q' 1
+# Animations. Two screenshots a moment apart: the image on the cursor's line
+# must differ between them, the rest of the screen must not.
+moved() { echo "$1: $(compare -metric AE "$out/$1-1.png" "$out/$1-2.png" null: 2>&1) pixels changed between the two screenshots"; }
+keys ":cd $work/animproj\r:edit src/anims.ts\r:ImgInline\r" 5; keys ':echo ""\r' 1; shot anim-none-1; sleep 0.5; shot anim-none-2; moved anim-none
+keys ':3\r' 2; keys ':echo ""\r' 1; shot anim-gif-1; sleep 0.5; shot anim-gif-2; moved anim-gif
+keys ':4\r' 2; keys ':echo ""\r' 1; shot anim-webp-1; sleep 0.5; shot anim-webp-2; moved anim-webp
+keys ':5\r' 2; keys ':echo ""\r' 1; shot anim-apng-1; sleep 0.3; shot anim-apng-2; moved anim-apng
+keys ':9\r' 2; keys ':echo ""\r' 1; shot anim-pair-1; sleep 0.3; shot anim-pair-2; moved anim-pair
+keys ':6\r' 2; keys ':echo ""\r' 1; shot anim-still-1; sleep 0.5; shot anim-still-2; moved anim-still
+keys ':ImgTree .\r' 4; keys 'E' 2; keys '/sticker\r' 3; keys ':echo ""\r' 1; shot anim-tree-1; sleep 0.3; shot anim-tree-2; moved anim-tree
+keys '/still\r' 3; keys ':echo ""\r' 1; shot anim-tree-still-1; sleep 0.5; shot anim-tree-still-2; moved anim-tree-still
 keys 'q' 1
 keys ':qa!\r' 1

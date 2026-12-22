@@ -1,5 +1,6 @@
 -- Download (curl), cache on disk, and convert to PNG (ImageMagick).
 -- Nothing here knows where a URL came from or how it will be drawn.
+local anim = require("image_preview.anim")
 local config = require("image_preview.config")
 local imginfo = require("image_preview.imginfo")
 local util = require("image_preview.util")
@@ -292,6 +293,7 @@ end
 ---@field height integer
 ---@field orig { path: string, format: string, width: integer|nil, height: integer|nil, bytes: integer }
 ---@field url string      where it was loaded from
+---@field anim { format: string, frames: integer, delays: integer[], duration: integer }|nil  set when the file is an animation
 
 --- Get an image as a PNG that fits into `w` x `h` pixels.
 ---@param url string
@@ -322,6 +324,7 @@ function M.get(url, w, h, cb)
         path = path,
         width = pinfo.width,
         height = pinfo.height,
+        anim = anim.probe(orig, info.format),
         orig = {
           path = orig,
           format = info.format,
@@ -331,6 +334,205 @@ function M.get(url, w, h, cb)
         },
       })
     end)
+  end)
+end
+
+-- ---------------------------------------------------------------------------
+-- step 3, only for an animation that is played: every frame as a PNG
+--
+--   <dir>/<sha256(url)>-WxH-aS-0000.png ...   frame by frame, each a whole picture
+--   <dir>/<sha256(url)>-WxH-aS.ok             written last: the number of frames
+--
+-- S is the step: 1 keeps every frame, 2 every second one, and so on.
+-- ---------------------------------------------------------------------------
+
+local framing = {} ---@type table<string, function[]>
+
+--- How an animation is cut down to what the limits allow.
+---@param image image_preview.Image
+---@param w integer pixel box
+---@param h integer
+---@return integer step, integer w, integer h, integer[] delays
+function M.frame_plan(image, w, h)
+  local o = config.options.animation
+  local a = image.anim
+  local step = math.max(1, math.ceil(a.frames / math.max(1, o.max_frames)))
+  local delays = {}
+  for i = 1, a.frames, step do
+    local d = 0
+    for k = i, math.min(i + step - 1, a.frames) do
+      d = d + a.delays[k]
+    end
+    delays[#delays + 1] = d
+  end
+  -- the size a frame comes out at: fitted into the box, never enlarged
+  local ow, oh = image.orig.width or w, image.orig.height or h
+  local scale = math.min(1, w / ow, h / oh)
+  local fw, fh = math.max(1, ow * scale), math.max(1, oh * scale)
+  local total = #delays * fw * fh * 4
+  if total > o.max_bytes then
+    local shrink = math.sqrt(o.max_bytes / total)
+    w = math.max(16, math.floor(fw * shrink / 8) * 8)
+    h = math.max(16, math.floor(fh * shrink / 8) * 8)
+  end
+  return step, w, h, delays
+end
+
+local function frame_prefix(url, w, h, step)
+  return ("%s/%s-%dx%d-a%d"):format(config.cache_dir(), M.key(url), w, h, step)
+end
+
+local function frame_paths(prefix, n)
+  local paths = {}
+  for i = 1, n do
+    paths[i] = ("%s-%04d.png"):format(prefix, i - 1)
+    if not exists(paths[i]) then
+      return nil
+    end
+  end
+  return paths
+end
+
+--- ImageMagick arguments that put the frames of a GIF or WebP together.
+local function coalesce_cmd(magick, format, orig, frames, step, w, h, prefix)
+  local cmd = { magick, "-background", "none", ("%s:%s"):format(format, orig), "-coalesce" }
+  if step > 1 then
+    local drop = {}
+    for i = 0, frames - 1, step do
+      if step > 1 and i + 1 <= frames - 1 then
+        drop[#drop + 1] = ("%d-%d"):format(i + 1, math.min(i + step - 1, frames - 1))
+      end
+    end
+    vim.list_extend(cmd, { "-delete", table.concat(drop, ",") })
+  end
+  -- the files are numbered as the frames were in the original, gaps and all
+  vim.list_extend(cmd, { "-thumbnail", ("%dx%d>"):format(w, h), "+repage", ("png:%s-%%04d.png"):format(prefix) })
+  return cmd
+end
+
+--- ImageMagick arguments that build every frame of an animated PNG from
+--- the pieces anim.apng_frame() wrote: each piece is put in its place on
+--- the picture so far, drawn over it or replacing it, and afterwards its
+--- area stays, is cleared, or goes back to what it was, as the file says.
+local function apng_cmd(magick, info, subs, step, w, h, prefix)
+  local cmd = { magick, "-size", ("%dx%d"):format(info.width, info.height), "xc:none", "-write", "mpr:c", "+delete" }
+  local function add(...)
+    vim.list_extend(cmd, { ... })
+  end
+  local out = 0
+  for k, f in ipairs(info.frames) do
+    local at = ("+%d+%d"):format(f.x, f.y)
+    add("(", "mpr:c", "(", "png:" .. subs[k], ")", "-geometry", at, "-compose", f.blend == 0 and "Copy" or "Over", "-composite", "-write", "mpr:o")
+    if (k - 1) % step == 0 then
+      add("-thumbnail", ("%dx%d>"):format(w, h), "-write", ("png:%s-%04d.png"):format(prefix, out))
+      out = out + 1
+    end
+    add("+delete", ")")
+    local dispose = f.dispose
+    if dispose == 2 and k == 1 then
+      dispose = 1
+    end
+    if dispose == 0 then
+      add("(", "mpr:o", "-write", "mpr:c", "+delete", ")")
+    elseif dispose == 1 then
+      add("(", "mpr:o", "(", "-size", ("%dx%d"):format(f.w, f.h), "xc:none", ")", "-geometry", at, "-compose", "Copy", "-composite", "-write", "mpr:c", "+delete", ")")
+    end
+  end
+  add("mpr:c", "null:")
+  return cmd
+end
+
+M._apng_cmd = apng_cmd
+
+--- The frames of an animated image as PNG files that fit into `w` x `h`
+--- pixels, each a whole picture, with the time each one is shown.
+---@param image image_preview.Image  with image.anim set
+---@param w integer
+---@param h integer
+---@param cb fun(err: string|nil, frames: { paths: string[], delays: integer[] }|nil)
+function M.frames(image, w, h, cb)
+  local a = image.anim
+  if not a then
+    return cb("not an animation")
+  end
+  local step, delays
+  step, w, h, delays = M.frame_plan(image, w, h)
+  local n = #delays
+  local prefix = frame_prefix(image.url, w, h, step)
+  local function result()
+    if tonumber(util.read_file(prefix .. ".ok", 64) or "") ~= n then
+      return nil
+    end
+    local paths = frame_paths(prefix, n)
+    return paths and { paths = paths, delays = delays } or nil
+  end
+  local have = result()
+  if have then
+    return cb(nil, have)
+  end
+  local magick = M.magick()
+  if not magick then
+    return cb("ImageMagick is needed to play animations")
+  end
+  if framing[prefix] then
+    table.insert(framing[prefix], cb)
+    return
+  end
+  framing[prefix] = { cb }
+  local temp, rename = {}, false
+  local function finish(err)
+    for _, path in ipairs(temp) do
+      os.remove(path)
+    end
+    local waiting = framing[prefix]
+    framing[prefix] = nil
+    local res = not err and result() or nil
+    for _, f in ipairs(waiting) do
+      f(err or (not res and "convert: frames are missing") or nil, res)
+    end
+  end
+  ensure_dir()
+  local cmd
+  if a.format == "apng" then
+    local bytes = util.read_file(image.orig.path)
+    local info = bytes and anim.apng(bytes)
+    if not info or #info.frames ~= a.frames then
+      return finish("could not read the animation")
+    end
+    for k = 1, #info.frames do
+      temp[k] = ("%s.part%d-%04d.png"):format(prefix, uv.os_getpid(), k)
+      local f = io.open(temp[k], "wb")
+      if not f then
+        return finish("cache: cannot write")
+      end
+      f:write(anim.apng_frame(bytes, info, k))
+      f:close()
+    end
+    cmd = apng_cmd(magick, info, temp, step, w, h, prefix)
+  else
+    local part = ("%s.part%d"):format(prefix, uv.os_getpid())
+    cmd = coalesce_cmd(magick, a.format, image.orig.path, a.frames, step, w, h, part)
+    for i = 1, n do
+      temp[i] = ("%s-%04d.png"):format(part, (i - 1) * step)
+    end
+    rename = true
+  end
+  M._stats.conversions = M._stats.conversions + 1
+  run(cmd, function(code, stderr)
+    if code == 0 and rename then
+      for i = 1, n do
+        os.rename(temp[i], ("%s-%04d.png"):format(prefix, i - 1))
+      end
+    end
+    if code ~= 0 or not frame_paths(prefix, n) then
+      return finish("convert: " .. short_error(stderr, code))
+    end
+    local f = io.open(prefix .. ".ok", "w")
+    if f then
+      f:write(tostring(n))
+      f:close()
+    end
+    finish(nil)
   end)
 end
 

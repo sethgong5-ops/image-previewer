@@ -8,6 +8,7 @@ local kitty = require("image_preview.kitty")
 local term = require("image_preview.term")
 
 local M = {}
+local px_box
 
 ---@class image_preview.Entry
 ---@field status "loading"|"ready"|"error"|"missing"   missing: a uuid that turned out not to be an image
@@ -20,7 +21,8 @@ local listener_id = 0
 
 --- Pixel box an image of this kind is converted to.
 ---@param kind "thumb"|"preview"
-local function px_box(kind)
+---@return integer, integer
+function M.px_box(kind)
   local cw, ch = term.cell_size()
   if kind == "preview" then
     local max = config.options.preview_max_px
@@ -34,6 +36,8 @@ local function px_box(kind)
   local h = math.ceil(rows * ch / 16) * 16
   return w, h
 end
+
+px_box = M.px_box
 
 --- An image is named either by a URL or by a match from scan.lua (which may
 --- carry several candidate URLs).
@@ -151,6 +155,7 @@ function M.announce(fired, id, image, where)
     path = image.orig and image.orig.path or image.path, -- the file as downloaded, not the PNG made for the terminal
     url = image.url,
     format = image.orig and image.orig.format,
+    frames = image.anim and image.anim.frames or nil, -- only for an animation
     buf = where.buf,
     file = where.file,
     lnum = where.lnum,
@@ -193,7 +198,11 @@ function M.describe(image)
   if o.width and o.height then
     parts[#parts + 1] = ("%d×%d"):format(o.width, o.height)
   end
-  parts[#parts + 1] = o.format:upper()
+  local a = image.anim
+  parts[#parts + 1] = (a and a.format or o.format):upper()
+  if a then
+    parts[#parts + 1] = ("%d frames"):format(a.frames)
+  end
   parts[#parts + 1] = require("image_preview.util").human_size(o.bytes)
   return table.concat(parts, " · ")
 end

@@ -20,7 +20,7 @@
 - 支持 kitty 图形协议里 Unicode 占位符的终端：kitty 0.28+、Ghostty，以及基于 libghostty 的终端。
 - `termguicolors` 打开。
 - `curl`。
-- ImageMagick（`magick` 或 `convert`）：JPEG、GIF、WebP 等要靠它转成 PNG，也靠它缩小。没有它只能显示 PNG。
+- ImageMagick（`magick` 或 `convert`）：JPEG、GIF、WebP 等要靠它转成 PNG，也靠它缩小，播放动图时靠它拆帧。没有它只能显示 PNG，动图只显示第一帧。
 - 可选：`rsvg-convert`（SVG 更清楚），`rg`（`:ImgTree` 会遵守 `.gitignore`）。
 
 装好后跑一次 `:checkhealth image_preview`，它会逐项告诉你缺什么。
@@ -101,6 +101,30 @@ vim.keymap.set("n", "<leader>ig", "<cmd>ImgGroup<cr>", { desc = "这一行用到
 
 - `:ImgRedraw`：把图重新发给终端。终端被清屏、tmux 重新 attach 之后用。
 - `:ImgCacheClear`：删掉磁盘上的缓存，包括下载的图片和名字索引。
+
+## 动图
+
+GIF、动态 WebP 和 APNG 都能播放。APNG 的文件名通常也是 `.png`，插件看的是文件内容，不看后缀。
+
+![光标所在行的两张动图在播放](docs/animation.png)
+
+平时动图只显示第一帧，旁边标着 `▶ 24`，意思是这是动图，一共 24 帧。光标移到它所在的那一行，它开始播放；光标移走，回到第一帧。一行里有几张动图就一起播放，最多四张。目录树里，光标停在一张动图上时，右边的大图会播放。
+
+播放一律循环，不看文件里写的循环次数。
+
+播放这件事交给终端做。插件把每一帧发给终端一次，告诉它每帧停多久，然后让它循环播放，用的是 kitty 图形协议里的动画指令。之后换帧全由终端完成，Neovim 不用再做什么。光标移开时，这些帧从终端里删掉。
+
+第一次播放一张动图，要先把它拆成一帧帧完整的 PNG，放进缓存目录，以后直接用。GIF 和 WebP 由 ImageMagick 拆。APNG 是插件自己按 APNG 的规则拆开，再让 ImageMagick 拼成完整的帧，不需要 ffmpeg。
+
+太大的动图会先缩减，免得把终端塞满：
+
+- 超过 `animation.max_frames`（默认 120）帧的，均匀地抽帧，总时长不变。
+- 所有帧的像素加起来超过 `animation.max_bytes`（默认 64 MB）的，把每帧缩小再发，终端会把它放大回原来占的格数。
+- 终端读不到缓存文件、只能直接发数据时（经 SSH，或在 Rex 里），一张动图最多发 6 MB，超过就再隔一帧丢一帧。
+
+不想播放就设 `animation = { enabled = false }`。
+
+终端要认得 kitty 的动画指令才会动。kitty 认得；Ghostty 的发布说明写的是从 1.4 起支持。不认得的终端里，动图停在第一帧，和没有这个功能时一样。拆帧失败时（比如没装 ImageMagick）也是停在第一帧，目录树的大图下面会写明原因。
 
 ## 用 uuid 表示图片的项目
 
@@ -202,6 +226,7 @@ vim.api.nvim_create_autocmd("User", {
     -- img.path    原始文件在磁盘上的路径（不是给终端用的缩略图）
     -- img.url     图片的 URL
     -- img.format  "png" "jpeg" "gif" "webp" "svg" ...
+    -- img.frames  动图的帧数；不是动图时是 nil
     -- img.buf     图片所在的 buffer；从目录树触发时是 nil
     -- img.file    图片所在的文件
     -- img.lnum    所在的行
@@ -253,6 +278,11 @@ require("image_preview").setup({
   references = true,     -- 在引用常量的地方也显示图片
   lsp = false,           -- 引用再让语言服务器确认一遍；关着时不发任何 LSP 请求
   index_cache = true,    -- 名字索引存到缓存目录，下次启动只读改过的文件
+  animation = {
+    enabled = true,      -- 光标所在行的动图和目录树的大图会播放
+    max_frames = 120,    -- 帧数超过它就抽帧
+    max_bytes = 64 * 1024 * 1024,  -- 一张动图所有帧的像素总量上限（每像素 4 字节），超过就缩小
+  },
   resolvers = {},
   extensions = { "png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico" },
   inline = {
@@ -307,11 +337,13 @@ set -as terminal-features ",*:RGB"
 | `usage.lua` | 读一个文件的文本：导入了哪些名字，在哪里用到 |
 | `refs.lua` | 引用：把当前 buffer 里用到的名字交给索引换成图片；可选的 LSP 确认 |
 | `files.lua` | 列出项目里要读的文件 |
-| `fetch.lua` | curl 下载、磁盘缓存、转 PNG |
+| `fetch.lua` | curl 下载、磁盘缓存、转 PNG、拆出动图的各帧 |
 | `imginfo.lua` | 从文件头读格式和尺寸 |
+| `anim.lua` | 从文件里读出是不是动图、有几帧、每帧多久；把 APNG 拆成一帧一个 PNG |
 | `loader.lua` | 每张图的状态（加载中、好了、失败），通知视图 |
 | `kitty.lua` | 协议：转义序列和占位符文字 |
 | `images.lua` | 哪些图已经发给终端，id 和高亮组；太久没用的从终端里释放 |
+| `player.lua` | 播放一张动图：要来各帧，发给终端，停的时候删掉 |
 | `term.lua` | 终端识别、格子像素大小、往终端写 |
 | `inline.lua` | 行内缩略图 |
 | `tree.lua` | 目录树和预览 |
@@ -320,7 +352,7 @@ set -as terminal-features ",*:RGB"
 
 ```sh
 nvim --headless -u NONE -l tests/run.lua          # 全部
-nvim --headless -u NONE -l tests/run.lua scan     # 只跑一组：scan kitty fetch inline tree uuid defs refs index
+nvim --headless -u NONE -l tests/run.lua scan     # 只跑一组：scan kitty fetch inline tree uuid defs refs index anim
 ```
 
 不依赖 plenary。需要 `python3`（本地起一个 HTTP 服务器提供样例图片）、`curl`、ImageMagick、`rsvg-convert`。测试里终端是假的，只记录写出去的内容。
@@ -330,15 +362,18 @@ nvim --headless -u NONE -l tests/run.lua scan     # 只跑一组：scan kitty fe
 - `sh tests/manual/kitty-screenshots.sh [输出目录]`：在虚拟显示器（Xvfb）里起 kitty 和 Neovim，打开各个视图并截图。加 `IMG_TMUX=1 IMG_TRANSFER=direct` 走 tmux 和直接发数据。
 - `python3 tests/manual/pty_write.py`：比较几种往终端写大块数据的方式哪种能写全。
 - `LSP_CMD="typescript-language-server --stdio" nvim --headless -u NONE -l tests/manual/lsp_real.lua`：`lsp = true` 接一个真实的 TypeScript 语言服务器，逐行对比文本的结果和确认后的结果。
+- `sh tests/manual/apng/compare.sh`：`make_apng.py` 造几个 APNG，各种摆放方式都用到，同时按 APNG 的规则算出每一帧应有的样子；脚本让插件拆帧，再逐帧比较。
 - `tests/manual/scale/`：造一个一万张图的项目（`gen.js`），在 Neovim 里量索引（`index.lua`）和两个视图（`views.lua`）的耗时。用法写在各文件开头。
 
 ## 验证过什么，没验证过什么
 
 验证过（Ubuntu 24.04，kitty 0.32.2，tmux 3.4；Neovim 0.9.5 和 0.13.0 各做了一遍）：
 
-- 120 项自动测试：解析器、URL 规则、uuid 和模板、下载和缓存、协议编码、定义的名字、名字索引和它的缓存文件、引用（纯文本，以及接一个测试里的假语言服务器）、行内视图的 extmark、树的结构和按键、预览内容、缩略图的释放、加载事件。
+- 136 项自动测试：解析器、URL 规则、uuid 和模板、下载和缓存、协议编码、定义的名字、名字索引和它的缓存文件、引用（纯文本，以及接一个测试里的假语言服务器）、行内视图的 extmark、树的结构和按键、预览内容、缩略图的释放、加载事件、动图（识别、拆帧、发给终端的指令、光标移入移出）。
 - 在真实的 kitty 里截图看过：行内缩略图（PNG、JPEG、GIF、SVG、`getImg()`、404、uuid、TSX 里的引用和成组的引用）、滚动、分屏、关闭；目录树的两个分组、引用次数、大图预览、网格、树内缩略图、`:ImgGroup`。`docs/` 里的图就是这些截图。
-- 同样的检查在 tmux 里做过，两种传输方式（路径、直接发数据）都看过。
+- 动图在真实的 kitty 里看过：GIF、WebP、APNG 三种，光标在那一行时隔半秒截两张图，图在变；光标在别处或在静止的图上时，两张截图完全一样。目录树的大图同样。
+- 同样的检查在 tmux 里做过，两种传输方式（路径、直接发数据）都看过，动图也在内。
+- APNG 拆帧和按规则算出的参考帧逐帧比过：5 个文件 66 帧，全部一致（`tests/manual/apng/compare.sh`）。
 - 0.13.0 上 `:checkhealth vim.deprecated` 没有报废弃的调用。
 - `lsp = true` 接过两个真实的语言服务器：typescript-language-server 6.1.0 配 TypeScript 5.9.3，和 TypeScript 7.1.2 自带的 `tsc --lsp`。同名常量靠它分清了；TypeScript 5.9 刚启动时答不上来，过一两秒重问就有了。
 
@@ -356,17 +391,20 @@ nvim --headless -u NONE -l tests/run.lua scan     # 只跑一组：scan kitty fe
 
 翻完那 500 张，下载的只有翻到过的那些；终端里同时留着的缩略图不超过 256 张，高亮组一共只建过 257 个。统计“谁引用了谁”要 50 毫秒左右，这一步目前是一次做完的，没有分段。
 
+动图拆帧的耗时（拆一次，之后用缓存；这段时间 Neovim 不卡，图先停在第一帧）：60 帧、480×270 的 GIF、WebP、APNG，缩略图大小约 0.5 秒，大图 0.7 到 1.2 秒。300 帧、800×600 的 GIF 抽成 100 帧，缩略图 2.7 秒，大图 6.7 秒。拆好以后发给终端只要几毫秒；直接发数据时，最大的一张发了 6.7 MB，Neovim 最长停了 11 毫秒。
+
 没验证过：
 
 - **Neovim 0.10 到 0.12。**两头的 0.9.5 和 0.13.0 都过了，中间的版本没单独跑。
-- **Rex、Ghostty。**只在 kitty 里看过。Rex 按 `TERM` 里含 `rex` 或有 `REX_SERVER` 环境变量来识别，并且默认直接发数据（它的会话可能跑在另一台机器上）。这个识别依据来自一篇介绍文章，不是 Rex 自己的文档。认不出来时设 `backend = "kitty"`。
+- **Rex、Ghostty。**只在 kitty 里看过，动图也是。Rex 用的是 Ghostty 的内核，Ghostty 1.4 的发布说明写了支持动画指令，但 Rex 里图片经占位符显示时会不会动，没有资料，也没法在这里试。Rex 按 `TERM` 里含 `rex` 或有 `REX_SERVER` 环境变量来识别，并且默认直接发数据（它的会话可能跑在另一台机器上）。这个识别依据来自一篇介绍文章，不是 Rex 自己的文档。认不出来时设 `backend = "kitty"`。
 - **macOS。**格子像素大小用 `ioctl` 问终端，macOS 上用的常量和 Linux 不同，那一支没跑过。
 - **经 SSH 使用。**直接发数据这条路在本机 tmux 里看过，没有真的隔着 SSH。
 - Windows 原生不支持。WSL 里只要终端支持就应该可以，没试过。
 
 ## 已知限制
 
-- GIF 只显示第一帧。
+- 动图只在光标所在的行和目录树的大图里播放。网格和树内缩略图里是第一帧。
+- APNG 是在 Neovim 里拆开的，1 MB 大约停 10 毫秒。几十 MB 的 APNG 第一次播放时会顿一下。
 - 引用是读文本得出的，看不出来的情况见“在引用的地方显示”。只认 JavaScript 和 TypeScript 的 `import` / `require` 写法。
 - 目录树里 uuid 超过 200 个时，不会一次问完哪些是图片：某个 uuid 所在的行滚到屏幕上才去问，在那之前它先算作图片。
 - 引用次数来自文本索引，`lsp = true` 只修正屏幕上的行内显示，不改目录树里的次数。

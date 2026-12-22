@@ -167,6 +167,7 @@ function M.clear_cache()
   require("image_preview.refs").reset()
   local n = require("image_preview.fetch").clear_cache()
   require("image_preview.loader").reset()
+  require("image_preview.player").reset()
   require("image_preview.images").clear()
   require("image_preview.inline").redraw_all()
   return n
