@@ -88,7 +88,7 @@ CONF
 server=$!
 Xvfb "$display" -screen 0 1040x1000x24 >/dev/null 2>&1 &
 xvfb=$!
-trap 'kill $server $xvfb ${kitty:-} 2>/dev/null; tmux -L imgbench kill-server 2>/dev/null; rm -rf "$work"' EXIT
+trap 'kill $server $xvfb ${kitty:-} 2>/dev/null || true; tmux -L imgbench kill-server 2>/dev/null || true; rm -rf "$work"' EXIT
 sleep 1
 
 nvim_cmd="nvim -u $work/init.lua anims.ts"

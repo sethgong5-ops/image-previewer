@@ -43,6 +43,10 @@ cp "$work/uuidproj/.nvim.lua" "$work/usageproj/.nvim.lua"
 # animated images: GIF, WebP and APNG
 cp -r "$root/tests/fixtures/anim-project" "$work/animproj"
 grep -rl PORT "$work/animproj" | xargs sed -i "s/PORT/$port/g"
+# where images stand: a long line (wrapped, or scrolled sideways), tabs, wide characters
+filler='const a_rather_long_name = 1; const another_long_name = 2; const and_one_more_of_them = 3; const last = 4;'
+printf '%s const far = "http://127.0.0.1:%s/hero.png";\n\tconst 图片 = "http://127.0.0.1:%s/avatar.jpg";\nconst pair = ["http://127.0.0.1:%s/coupon.png", "http://127.0.0.1:%s/avatar.jpg"]; const third = "http://127.0.0.1:%s/hero.png";\n' \
+  "$filler" "$port" "$port" "$port" "$port" "$port" > "$work/proj/src/place.ts"
 cat > "$work/init.lua" <<LUA
 vim.opt.runtimepath:prepend("$root")
 vim.o.termguicolors = true
@@ -61,7 +65,7 @@ CONF
 server=$!
 Xvfb "$display" -screen 0 1040x720x24 >/dev/null 2>&1 &
 xvfb=$!
-trap 'kill $server $xvfb ${kitty:-} 2>/dev/null; tmux -L imgshots kill-server 2>/dev/null; rm -rf "$work"' EXIT
+trap 'kill $server $xvfb ${kitty:-} 2>/dev/null || true; tmux -L imgshots kill-server 2>/dev/null || true; rm -rf "$work"' EXIT
 sleep 1
 
 nvim_cmd="nvim -u $work/init.lua src/constants.ts"
@@ -96,6 +100,13 @@ keys 'q' 1
 keys ':ImgTree .\r' 4; keys 'j\r' 2; keys 'jjjj' 3; keys ':echo ""\r' 1;                                  shot refs-tree
 keys 'gg/constants.ts\r' 1; keys '\r' 2; keys '\t' 3; keys ':echo ""\r' 1;                                shot refs-tree-thumbs
 keys 'q' 1
+# Each image under its constant: on a wrapped line, with the window scrolled
+# sideways, after a tab and after wide characters, three on one line.
+keys ":cd $work/proj\r:edit src/place.ts\r:set wrap\r:ImgInline\r" 5; keys ':echo ""\r' 1; shot place-wrap
+keys ':set showbreak=>>>\r' 2; keys ':echo ""\r' 1;                                           shot place-showbreak
+keys ':set showbreak= nowrap\r' 2; keys ':echo ""\r' 1;                                       shot place-nowrap
+keys '40zl' 2; keys ':echo ""\r' 1;                                                           shot place-scrolled
+keys '0:set wrap\r:ImgInline off\r' 1
 # Animations. Two screenshots a moment apart: every animated image on screen
 # must differ between them, wherever the cursor is; with animation turned
 # off nothing may differ.

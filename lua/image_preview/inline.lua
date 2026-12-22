@@ -120,6 +120,112 @@ local function block(match, entry, rows, max_cols, want, held, anim_hl)
   return out, not (entry and entry.status == "error")
 end
 
+--- Where the images of one line go. Each unit (an image with what belongs
+--- to it) would like its left edge at a column, under the constant it
+--- stands for. Units that would overlap move right; if the row then runs
+--- past the window they all move left as far as needed; what does not fit
+--- even from the left edge runs off to the right.
+---@param units { col: integer, width: integer }[]  in the order of their columns
+---@param room integer|nil  width of the window's text area
+---@return integer[] starts
+local function layout(units, room)
+  local starts = {}
+  local edge = 0
+  for i, u in ipairs(units) do
+    starts[i] = math.max(u.col, edge)
+    edge = starts[i] + u.width + 1
+  end
+  if room and room > 0 then
+    local limit = room
+    for i = #units, 1, -1 do
+      starts[i] = math.max(0, math.min(starts[i], limit - units[i].width))
+      limit = starts[i] - 1
+    end
+    edge = 0
+    for i, u in ipairs(units) do
+      starts[i] = math.max(starts[i], edge)
+      edge = starts[i] + u.width + 1
+    end
+  end
+  return starts
+end
+
+M._layout = layout
+
+--- The window a buffer's images are laid out for: the current one if it
+--- shows the buffer, else the first that does. With what is needed to turn
+--- a place in a line into a column of the window.
+local function window_of(buf)
+  local win = api.nvim_get_current_win()
+  if api.nvim_win_get_buf(win) ~= buf then
+    win = vim.fn.win_findbuf(buf)[1]
+  end
+  if not win or not api.nvim_win_is_valid(win) then
+    return nil
+  end
+  local info = vim.fn.getwininfo(win)[1] or {}
+  local leftcol = api.nvim_win_call(win, function()
+    return vim.fn.winsaveview().leftcol
+  end)
+  return {
+    win = win,
+    room = api.nvim_win_get_width(win) - (info.textoff or 0),
+    first = (info.wincol or 1) + (info.textoff or 0),
+    wrap = vim.wo[win].wrap,
+    leftcol = leftcol or 0,
+    tabstop = vim.bo[buf].tabstop,
+  }
+end
+
+--- The window column under which a match stands: where its text starts in
+--- the line, counted in screen cells (a tab is as wide as it is shown, a
+--- Chinese character two cells), then as the window shows the line.
+local function column_of(line, m, w, lnum)
+  if w and lnum then
+    -- Neovim knows best where it drew the text: it counts tabs, wide
+    -- characters, wrapping with 'showbreak' and 'breakindent', and text
+    -- other plugins put into the line (inlay hints). It only answers for
+    -- text that is on screen now.
+    local ok, at = pcall(vim.fn.screenpos, w.win, lnum, (m.col or 0) + 1)
+    if ok and type(at) == "table" and (at.row or 0) > 0 and (at.col or 0) >= w.first then
+      return at.col - w.first
+    end
+  end
+  local before = line:sub(1, m.col or 0)
+  local col
+  if before:find("\t", 1, true) then
+    -- a tab is as wide as the buffer's 'tabstop' makes it at its place
+    -- (strdisplaywidth would take the current window's, which may show
+    -- another buffer)
+    local ts = w and w.tabstop or 8
+    col = 0
+    local from = 1
+    while true do
+      local tab = before:find("\t", from, true)
+      col = col + vim.fn.strdisplaywidth(before:sub(from, (tab or 0) - 1))
+      if not tab then
+        break
+      end
+      col = col + ts - col % ts
+      from = tab + 1
+    end
+  else
+    col = vim.fn.strdisplaywidth(before)
+  end
+  if not w then
+    return col
+  end
+  if w.wrap then
+    -- on a wrapped line the image goes under the constant in the screen
+    -- row it is in ('showbreak' and 'breakindent' are only counted by the
+    -- lookup above, so a line off screen can be a few cells off until it
+    -- scrolls in)
+    return w.room > 0 and col % w.room or col
+  end
+  -- scrolled sideways: the virtual lines stay where they are, the text moves
+  return math.max(0, col - w.leftcol)
+end
+
 local function render(buf)
   local st = state[buf]
   if not st or not api.nvim_buf_is_valid(buf) then
@@ -210,6 +316,7 @@ local function render(buf)
   local moving = {}
   st.moving = moving -- the animations this buffer has on screen (see player.add_holder)
   local file = api.nvim_buf_get_name(buf)
+  local where = draw and window_of(buf) or nil
   for _, item in ipairs(items) do
     local virt_lines = {}
     local indent = item.indent > 0 and { string.rep(" ", item.indent) } or nil
@@ -248,8 +355,11 @@ local function render(buf)
           anim_hl, anim_status = player.want(entry.image, "thumb", cols, rows, st.on_anim)
         end
         local b, drawn = block(m, entry, opts.rows, opts.max_cols, want, held, anim_hl)
+        local unit
         if b then
-          blocks[#blocks + 1] = b
+          -- an image and what belongs to it stay together
+          unit = { m = m, blocks = { b } }
+          blocks[#blocks + 1] = unit
           any_drawn = any_drawn or drawn
         end
         if moves and b then
@@ -262,7 +372,7 @@ local function render(buf)
           for r = 1, opts.rows do
             mark[r] = r == 1 and { text, "Comment" } or { string.rep(" ", util.width(text)) }
           end
-          blocks[#blocks + 1] = mark
+          unit.blocks[#unit.blocks + 1] = mark
         end
         if m.more then
           -- a group of images of which only the first few are shown
@@ -271,24 +381,56 @@ local function render(buf)
           for r = 1, opts.rows do
             rest[r] = r == 1 and { text, "Comment" } or { string.rep(" ", #text) }
           end
-          blocks[#blocks + 1] = rest
+          if unit then
+            unit.blocks[#unit.blocks + 1] = rest
+          else
+            blocks[#blocks + 1] = { m = m, blocks = { rest } }
+          end
         end
       end
       -- a line whose images all failed only needs one row for the message,
       -- and a line with nothing to show needs none
       local rows = (#blocks == 0 and 0) or (any_drawn and opts.rows or 1)
-      for r = 1, rows do
-        local chunks = {}
-        if indent then
-          chunks[1] = indent
-        end
-        for i, b in ipairs(blocks) do
-          if i > 1 then
-            chunks[#chunks + 1] = { " " }
+      if rows > 0 then
+        -- each image under its constant; off screen the place does not matter
+        local line = want and (api.nvim_buf_get_lines(buf, item.lnum - 1, item.lnum, false)[1] or "") or nil
+        for _, unit in ipairs(blocks) do
+          unit.width = #unit.blocks - 1
+          for _, b in ipairs(unit.blocks) do
+            unit.width = unit.width + util.width(b[1][1])
           end
-          chunks[#chunks + 1] = b[r]
+          unit.col = line and column_of(line, unit.m, where, item.lnum) or item.indent
         end
-        virt_lines[r] = chunks
+        if line then
+          -- stable: units with the same column (a group) keep their order
+          for i, unit in ipairs(blocks) do
+            unit.order = i
+          end
+          table.sort(blocks, function(a, b)
+            if a.col ~= b.col then
+              return a.col < b.col
+            end
+            return a.order < b.order
+          end)
+        end
+        local starts = layout(blocks, where and where.room or nil)
+        for r = 1, rows do
+          local chunks = {}
+          local at = 0
+          for i, unit in ipairs(blocks) do
+            if starts[i] > at then
+              chunks[#chunks + 1] = { string.rep(" ", starts[i] - at) }
+            end
+            for k, b in ipairs(unit.blocks) do
+              if k > 1 then
+                chunks[#chunks + 1] = { " " }
+              end
+              chunks[#chunks + 1] = b[r]
+            end
+            at = starts[i] + unit.width
+          end
+          virt_lines[r] = chunks
+        end
       end
     end
     if #virt_lines > 0 then
@@ -346,6 +488,19 @@ local function setup_global()
       if ev.event == "VimResized" then
         term.reset()
       end
+      for _, buf in ipairs(visible_buffers()) do
+        state[buf].soon.call()
+      end
+    end,
+  })
+  -- what changes the column a constant stands in on screen
+  api.nvim_create_autocmd("OptionSet", {
+    group = global_group,
+    pattern = {
+      "wrap", "tabstop", "number", "relativenumber", "numberwidth", "signcolumn", "foldcolumn",
+      "breakindent", "breakindentopt", "showbreak", "linebreak",
+    },
+    callback = function()
       for _, buf in ipairs(visible_buffers()) do
         state[buf].soon.call()
       end

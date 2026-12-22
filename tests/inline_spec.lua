@@ -29,6 +29,16 @@ local function text_of(virt_line)
   return s
 end
 
+--- the first chunk of a virtual line that is not just room to its left
+local function first(virt_line)
+  for _, chunk in ipairs(virt_line or {}) do
+    if vim.trim(chunk[1]) ~= "" then
+      return chunk
+    end
+  end
+  return { "" }
+end
+
 local function settled(buf)
   return function()
     for _, vl in pairs(marks(buf)) do
@@ -64,7 +74,7 @@ H.describe("inline thumbnails", function()
     -- hero is 1200x630; with 10x20 cells and 3 rows that is 60px high, 114px wide -> 12 cells
     local hero = m[5]
     for r = 1, 3 do
-      H.eq("  ", hero[r][1][1], "indent like the code")
+      H.eq(string.rep(" ", 9), hero[r][1][1], "under the URL: two cells of indent, then `hero: \"`")
       local chunk = hero[r][2]
       H.eq(12, vim.fn.strdisplaywidth(chunk[1]))
       H.ok(vim.startswith(chunk[1], P), "placeholder text")
@@ -101,7 +111,7 @@ H.describe("inline thumbnails", function()
     H.wait(settled(buf), "images to load")
     local m = marks(buf)
     H.eq(1, #m[9])
-    H.eq("  ✗ notFound: HTTP 404", text_of(m[9][1]))
+    H.eq(string.rep(" ", 13) .. "✗ notFound: HTTP 404", text_of(m[9][1]))
     H.eq("DiagnosticError", m[9][1][2][2])
   end)
 
@@ -128,11 +138,163 @@ H.describe("inline thumbnails", function()
     inline.enable(buf)
     H.wait(settled(buf), "images to load")
     local row = marks(buf)[1][1]
-    H.eq(3, #row)
-    H.eq(12, vim.fn.strdisplaywidth(row[1][1]))
-    H.eq(" ", row[2][1])
-    H.eq(6, vim.fn.strdisplaywidth(row[3][1]), "avatar is square: 3 rows = 60px = 6 cells")
-    H.ok(row[1][2] ~= row[3][2], "each image has its own id")
+    H.eq(4, #row)
+    -- each under its own URL
+    local line = api.nvim_buf_get_lines(buf, 0, 1, false)[1]
+    local first_at = line:find("http", 1, true) - 1
+    local second_at = line:find("http", first_at + 5, true) - 1
+    H.eq(string.rep(" ", first_at), row[1][1])
+    H.eq(12, vim.fn.strdisplaywidth(row[2][1]))
+    H.eq(string.rep(" ", second_at - first_at - 12), row[3][1])
+    H.eq(6, vim.fn.strdisplaywidth(row[4][1]), "avatar is square: 3 rows = 60px = 6 cells")
+    H.ok(row[2][2] ~= row[4][2], "each image has its own id")
+  end)
+
+  H.it("works out where images go: under their constant, moved only as far as needed", function()
+    local lay = inline._layout
+    -- room enough: each where it wants to be
+    H.eq({ 4, 30 }, lay({ { col = 4, width = 12 }, { col = 30, width = 6 } }, 80))
+    -- the second would overlap the first: it moves right, one cell apart
+    H.eq({ 4, 17 }, lay({ { col = 4, width = 12 }, { col = 10, width = 6 } }, 80))
+    -- a group: all at the same column, in their order
+    H.eq({ 10, 23, 36 }, lay({ { col = 10, width = 12 }, { col = 10, width = 12 }, { col = 10, width = 12 } }, 80))
+    -- it would run past the window: moved left until it fits
+    H.eq({ 68 }, lay({ { col = 75, width = 12 }, }, 80))
+    -- several: the last one fits, the ones before it make room
+    H.eq({ 49, 62, 75 }, lay({ { col = 60, width = 12 }, { col = 70, width = 12 }, { col = 78, width = 5 } }, 80))
+    -- more than fits side by side: from the left edge, the rest runs off to the right
+    H.eq({ 0, 13, 26 }, lay({ { col = 5, width = 12 }, { col = 6, width = 12 }, { col = 7, width = 12 } }, 30))
+    -- no window known: only overlaps are resolved
+    H.eq({ 100, 113 }, lay({ { col = 100, width = 12 }, { col = 100, width = 12 } }, nil))
+  end)
+
+  H.it("counts screen cells, not bytes, to find the column: tabs and wide characters", function()
+    T.fresh()
+    local base = T.serve()
+    local buf = open(vim.fn.tempname() .. ".ts")
+    vim.bo[buf].tabstop = 4
+    vim.wo.wrap = false
+    api.nvim_buf_set_lines(buf, 0, -1, false, {
+      ('\tconst 图片 = "%s/hero.png";'):format(base),
+      ('const a = 1;\tconst b = "%s/hero.png";'):format(base),
+    })
+    inline.enable(buf)
+    H.wait(settled(buf), "images to load")
+    local m = marks(buf)
+    -- a tab of 4, "const " 6, two wide characters 4, " = " 3, the quote 1
+    H.eq(string.rep(" ", 4 + 6 + 4 + 3 + 1), m[1][1][1][1])
+    H.ok(vim.startswith(m[1][1][2][1], P))
+    -- "const a = 1;" is 12 cells, the tab takes it to 16, then `const b = "` 11
+    H.eq(string.rep(" ", 16 + 11), m[2][1][1][1])
+    -- another tab width moves the image with the text
+    vim.bo[buf].tabstop = 8
+    inline._render(buf)
+    m = marks(buf)
+    H.eq(string.rep(" ", 8 + 6 + 4 + 3 + 1), m[1][1][1][1])
+    vim.wo.wrap = true
+  end)
+
+  H.it("keeps the image in the window: moved left when its constant is near the right edge", function()
+    T.fresh()
+    local base = T.serve()
+    local buf = open(vim.fn.tempname() .. ".ts")
+    vim.wo.wrap = false
+    local width = api.nvim_win_get_width(0) - vim.fn.getwininfo(api.nvim_get_current_win())[1].textoff
+    local before = string.rep("x", width - 12)
+    api.nvim_buf_set_lines(buf, 0, -1, false, { ('%s "%s/hero.png"'):format(before, base) })
+    inline.enable(buf)
+    H.wait(settled(buf), "images to load")
+    local row = marks(buf)[1][1]
+    -- the URL starts 10 cells before the edge, the image is 12 wide
+    H.eq(string.rep(" ", width - 12), row[1][1])
+    H.eq(12, vim.fn.strdisplaywidth(row[2][1]))
+    -- a narrower window: laid out again, the same image, nothing sent again
+    local hl, written = row[2][2], #T.written()
+    vim.cmd("vsplit")
+    local narrow = api.nvim_win_get_width(0) - vim.fn.getwininfo(api.nvim_get_current_win())[1].textoff
+    H.ok(narrow < width - 12, "the window got narrower")
+    inline._render(buf)
+    row = marks(buf)[1][1]
+    H.eq(string.rep(" ", narrow - 12), row[1][1])
+    H.eq(hl, row[2][2])
+    H.eq(written, #T.written(), "nothing was sent again")
+    vim.cmd("only")
+    vim.wo.wrap = true
+  end)
+
+  H.it("follows the text when the window is scrolled sideways, and the screen row of a wrapped line", function()
+    T.fresh()
+    local base = T.serve()
+    local buf = open(vim.fn.tempname() .. ".ts")
+    local width = api.nvim_win_get_width(0) - vim.fn.getwininfo(api.nvim_get_current_win())[1].textoff
+    local before = string.rep("x", width + 20)
+    api.nvim_buf_set_lines(buf, 0, -1, false, { ('%s "%s/hero.png"'):format(before, base) })
+    -- wrapped: the URL is in the second screen row, 22 cells in
+    vim.wo.wrap = true
+    inline.enable(buf)
+    H.wait(settled(buf), "images to load")
+    H.eq(string.rep(" ", 22), marks(buf)[1][1][1][1])
+    -- not wrapped and scrolled 40 cells to the right: the text is at width + 22 - 40
+    vim.wo.wrap = false
+    vim.fn.winrestview({ leftcol = 40 })
+    inline._render(buf)
+    H.eq(string.rep(" ", width + 22 - 40), marks(buf)[1][1][1][1])
+    -- scrolled past it: at the left edge
+    vim.fn.winrestview({ leftcol = width + 60 })
+    inline._render(buf)
+    H.ok(vim.startswith(marks(buf)[1][1][1][1], P), "no room to its left")
+    vim.fn.winrestview({ leftcol = 0 })
+    vim.wo.wrap = true
+  end)
+
+  H.it("asks Neovim where the text is: showbreak, breakindent and text other plugins put in the line", function()
+    T.fresh()
+    local base = T.serve()
+    local buf = open(vim.fn.tempname() .. ".ts")
+    local width = api.nvim_win_get_width(0) - vim.fn.getwininfo(api.nvim_get_current_win())[1].textoff
+    local before = string.rep("x", width + 20)
+    api.nvim_buf_set_lines(buf, 0, -1, false, {
+      ('    %s "%s/hero.png"'):format(before, base),
+      ('const a = "%s/hero.png"'):format(base),
+    })
+    vim.wo.wrap = true
+    vim.wo.breakindent = true
+    vim.o.showbreak = ">> "
+    inline.enable(buf)
+    H.wait(settled(buf), "images to load")
+    -- second screen row: 3 of 'showbreak', 4 of the indent repeated, then 26 cells of text
+    H.eq(string.rep(" ", 3 + 4 + 26), marks(buf)[1][1][1][1])
+    vim.o.showbreak = ""
+    vim.wo.breakindent = false
+    inline._render(buf)
+    H.eq(string.rep(" ", 26), marks(buf)[1][1][1][1])
+    if vim.fn.has("nvim-0.10") == 1 then
+      -- an inlay hint before the value pushes the text, and the image with it
+      H.eq(string.rep(" ", 11), marks(buf)[2][1][1][1])
+      local ns = api.nvim_create_namespace("test_hint")
+      api.nvim_buf_set_extmark(buf, ns, 1, 7, { virt_text = { { ": string", "Comment" } }, virt_text_pos = "inline" })
+      inline._render(buf)
+      H.eq(string.rep(" ", 11 + 8), marks(buf)[2][1][1][1])
+    end
+  end)
+
+  H.it("moves an image when text is typed before its constant, without loading anything again", function()
+    T.fresh()
+    local base = T.serve()
+    local buf = open(vim.fn.tempname() .. ".ts")
+    api.nvim_buf_set_lines(buf, 0, -1, false, { ('x = "%s/hero.png"'):format(base) })
+    inline.enable(buf)
+    H.wait(settled(buf), "images to load")
+    local row = marks(buf)[1][1]
+    H.eq(string.rep(" ", 5), row[1][1])
+    local hl = row[2][2]
+    local written = #T.written()
+    api.nvim_buf_set_text(buf, 0, 0, 0, 0, { "const longer_" })
+    inline._render(buf)
+    row = marks(buf)[1][1]
+    H.eq(string.rep(" ", 5 + 13), row[1][1])
+    H.eq(hl, row[2][2], "the same image in the terminal")
+    H.eq(written, #T.written(), "nothing was sent again")
   end)
 
   H.it("only loads images near the window", function()
@@ -166,7 +328,7 @@ H.describe("inline thumbnails", function()
       return e and e.status == "ready"
     end, "image after scrolling")
     H.wait(function()
-      return vim.startswith(marks(buf)[302][1][1][1], P)
+      return vim.startswith(first(marks(buf)[302][1])[1], P)
     end, "thumbnail after scrolling")
   end)
 
@@ -233,7 +395,7 @@ H.describe("inline thumbnails", function()
     vim.cmd("ImgInline refresh")
     H.wait(function()
       local m = marks(buf)[1]
-      return m and #m == 3 and vim.startswith(m[1][1][1], P)
+      return m and #m == 3 and vim.startswith(first(m[1])[1], P)
     end, "image after refresh")
     os.remove(T.images .. "/late.png")
   end)
