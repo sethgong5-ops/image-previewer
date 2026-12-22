@@ -198,9 +198,11 @@ H.describe("directory tree", function()
     H.ok(st.prev_win == nil, "preview pane closed")
     H.eq(1, #api.nvim_tabpage_list_wins(st.tab))
     local url = ("http://127.0.0.1:%d/coupon.png"):format(T.port())
+    local missing = ("http://127.0.0.1:%d/missing.png"):format(T.port())
     H.wait(function()
-      local e = loader.peek(url, "thumb")
-      return e and e.status == "ready"
+      -- the last image to arrive, and the answer for the one that is not there
+      local e, m = loader.peek(url, "thumb"), loader.peek(missing, "thumb")
+      return e and e.status == "ready" and m and m.status == "error"
     end, "thumbnails")
     tree._render_tree(st)
     local l = lines(st.tree_buf)
