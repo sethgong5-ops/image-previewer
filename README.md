@@ -380,3 +380,7 @@ nvim --headless -u NONE -l tests/run.lua scan     # 只跑一组：scan kitty fe
 Neovim 的 stdout 和 stderr 是非阻塞的。一次写几十 KB 的图片数据，终端来不及读时会只写进去一半，而 Neovim 的界面进程同时也在往同一个终端写，两边的内容会夹在一起，转义序列就坏了。`io.stdout:write` 和 `nvim_chan_send(v:stderr, ...)` 都有这个问题。
 
 现在的做法分两种。新版 Neovim 有 `nvim_ui_send`，由界面进程自己按顺序写出去，优先用它；在 0.13.0 上试过，300 KB 一次写全。没有这个函数的旧版，另开一个指向同一个终端设备的文件描述符，保持阻塞模式，每个转义序列一次 `write`。`tests/manual/pty_write.py` 可以重现这个对比。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。
