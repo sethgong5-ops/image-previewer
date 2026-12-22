@@ -1,0 +1,96 @@
+#!/bin/sh
+# Opens every view in a real kitty window on a virtual display and saves
+# screenshots, so a human (or a model) can look at what the terminal drew.
+#
+#   tests/manual/kitty-screenshots.sh [output-dir]     default: ./shots
+#   IMG_TMUX=1 IMG_TRANSFER=direct tests/manual/kitty-screenshots.sh
+#
+# Needs: kitty, Xvfb, ImageMagick (import), python3, nvim; tmux for IMG_TMUX=1.
+set -eu
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+out=${1:-$PWD/shots}
+work=$(mktemp -d)
+port=18765
+display=:97
+sock=unix:$work/kitty.sock
+mkdir -p "$out"
+
+cp -r "$root/tests/fixtures/project" "$work/proj"
+grep -rl PORT "$work/proj" | xargs sed -i "s/PORT/$port/g"
+cat > "$work/proj/.nvim.lua" <<LUA
+require("image_preview").add_resolver({
+  name = "getImg",
+  pattern = [[getImg%(%s*["']([%w%-]+)["']%s*%)]],
+  resolve = function() return "http://127.0.0.1:$port/coupon.png" end,
+})
+LUA
+cp -r "$root/tests/fixtures/uuid-project" "$work/uuidproj"
+cat > "$work/uuidproj/.nvim.lua" <<LUA
+require("image_preview").setup({
+  uuid = {
+    urls = {
+      "http://127.0.0.1:$port/cdn-a/{id}.png",
+      "http://127.0.0.1:$port/cdn-b/{id}.png",
+    },
+  },
+})
+LUA
+# a project whose .tsx files use image constants defined in other files
+cp -r "$root/tests/fixtures/usage-project" "$work/usageproj"
+grep -rl PORT "$work/usageproj" | xargs sed -i "s/PORT/$port/g"
+cp "$work/uuidproj/.nvim.lua" "$work/usageproj/.nvim.lua"
+cat > "$work/init.lua" <<LUA
+vim.opt.runtimepath:prepend("$root")
+vim.o.termguicolors = true
+vim.o.number = true
+vim.o.swapfile = false
+require("image_preview").setup({ cache_dir = "$work/cache", transfer = vim.env.IMG_TRANSFER or "auto" })
+LUA
+cat > "$work/tmux.conf" <<CONF
+set -g allow-passthrough on
+set -g default-terminal "tmux-256color"
+set -as terminal-features ",xterm-kitty:RGB"
+set -g status off
+CONF
+
+(cd "$root/tests/fixtures/images" && exec python3 -m http.server "$port" --bind 127.0.0.1 >/dev/null 2>&1) &
+server=$!
+Xvfb "$display" -screen 0 1040x720x24 >/dev/null 2>&1 &
+xvfb=$!
+trap 'kill $server $xvfb ${kitty:-} 2>/dev/null; tmux -L imgshots kill-server 2>/dev/null; rm -rf "$work"' EXIT
+sleep 1
+
+nvim_cmd="nvim -u $work/init.lua src/constants.ts"
+if [ -n "${IMG_TMUX:-}" ]; then
+  nvim_cmd="tmux -L imgshots -f $work/tmux.conf new-session \"$nvim_cmd\""
+fi
+DISPLAY=$display LIBGL_ALWAYS_SOFTWARE=1 kitty --config NONE \
+  -o font_size=12 -o remember_window_size=no -o initial_window_width=1040 -o initial_window_height=720 \
+  -o confirm_os_window_close=0 -o allow_remote_control=yes --listen-on "$sock" \
+  --directory "$work/proj" sh -c "$nvim_cmd" >/dev/null 2>&1 &
+kitty=$!
+sleep 6
+
+keys() { DISPLAY=$display kitty @ --to "$sock" send-text "$1"; sleep "${2:-3}"; }
+shot() { DISPLAY=$display import -window root "$out/$1.png"; echo "saved $out/$1.png"; }
+
+keys ':source .nvim.lua\r:ImgInline\r' 4; keys ':echo ""\r' 1; shot inline
+keys '7\x05' 2;                                                 shot inline-scrolled
+keys ':ImgInline off\r' 2;                                      shot inline-off
+keys ':ImgTree src\r' 3; keys '\rjj' 3; keys ':echo ""\r' 1;    shot tree
+keys 'k' 2;                                                     shot tree-grid
+keys '\tE' 3;                                                   shot tree-thumbs
+keys 'q' 1
+# a project that refers to images by uuid, with two CDNs configured in its .nvim.lua
+keys ":cd $work/uuidproj\r:source .nvim.lua\r:edit src/icons.ts\r:ImgInline\r" 5; keys ':echo ""\r' 1; shot uuid-inline
+keys ':ImgTree .\r' 4; keys 'E' 3;                              shot uuid-tree
+keys 'q' 1
+keys ":cd $work/usageproj\r:source .nvim.lua\r:edit src/Banner.tsx\r:ImgInline\r" 5; keys ':echo ""\r' 1; shot refs-inline
+keys ":edit src/Gallery.tsx\r:ImgInline\r" 4; keys '8\x05' 2; keys ':echo ""\r' 1;                          shot refs-groups
+keys ':12\r:ImgGroup\r' 4; keys ':echo ""\r' 1;                                                           shot refs-group
+keys 'q' 1
+keys ':ImgTree .\r' 4; keys 'j\r' 2; keys 'jjjj' 3; keys ':echo ""\r' 1;                                  shot refs-tree
+keys 'gg/constants.ts\r' 1; keys '\r' 2; keys '\t' 3; keys ':echo ""\r' 1;                                shot refs-tree-thumbs
+keys 'q' 1
+keys ':qa!\r' 1

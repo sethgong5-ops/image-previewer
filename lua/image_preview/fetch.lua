@@ -1,0 +1,460 @@
+-- Download (curl), cache on disk, and convert to PNG (ImageMagick).
+-- Nothing here knows where a URL came from or how it will be drawn.
+local config = require("image_preview.config")
+local imginfo = require("image_preview.imginfo")
+local util = require("image_preview.util")
+
+local uv = util.uv
+local M = {}
+
+-- ---------------------------------------------------------------------------
+-- a small process queue
+-- ---------------------------------------------------------------------------
+
+local running = 0
+local queue = {}
+
+local function pump()
+  while running < config.options.download.concurrency and #queue > 0 do
+    local job = table.remove(queue, 1)
+    running = running + 1
+    local stderr, stdout = {}, {}
+    local ok, id = pcall(vim.fn.jobstart, job.cmd, {
+      stderr_buffered = true,
+      stdout_buffered = true,
+      on_stderr = function(_, data)
+        stderr = data or {}
+      end,
+      on_stdout = function(_, data)
+        stdout = data or {}
+      end,
+      on_exit = function(_, code)
+        running = running - 1
+        local msg = vim.trim(table.concat(stderr, "\n"))
+        local out = vim.trim(table.concat(stdout, "\n"))
+        vim.schedule(function()
+          job.cb(code, msg, out)
+          pump()
+        end)
+      end,
+    })
+    if not ok or id <= 0 then
+      running = running - 1
+      vim.schedule(function()
+        job.cb(-1, "could not start " .. tostring(job.cmd[1]))
+        pump()
+      end)
+    end
+  end
+end
+
+---@param cmd string[]
+---@param cb fun(code: integer, stderr: string, stdout: string)
+local function run(cmd, cb)
+  queue[#queue + 1] = { cmd = cmd, cb = cb }
+  pump()
+end
+
+-- ---------------------------------------------------------------------------
+-- cache layout:  <dir>/<sha256(url)>            the download, untouched
+--                <dir>/<sha256(url)>-WxH.png    converted to fit W x H pixels
+-- ---------------------------------------------------------------------------
+
+local function ensure_dir()
+  local dir = config.cache_dir()
+  if vim.fn.isdirectory(dir) == 0 then
+    vim.fn.mkdir(dir, "p")
+  end
+  return dir
+end
+
+function M.key(url)
+  return vim.fn.sha256(url)
+end
+
+local function is_local(url)
+  return url:sub(1, 1) == "/" or url:match("^file://") ~= nil
+end
+
+local function local_path(url)
+  return (url:gsub("^file://", ""))
+end
+
+function M.original_path(url)
+  if is_local(url) then
+    return local_path(url)
+  end
+  return config.cache_dir() .. "/" .. M.key(url)
+end
+
+function M.variant_path(url, w, h)
+  return ("%s/%s-%dx%d.png"):format(config.cache_dir(), M.key(url), w, h)
+end
+
+local function exists(path)
+  local st = uv.fs_stat(path)
+  return st ~= nil and st.type == "file" and st.size > 0, st
+end
+
+--- The ImageMagick command, or nil.
+function M.magick()
+  if M._magick == nil then
+    if vim.fn.executable("magick") == 1 then
+      M._magick = "magick"
+    elseif vim.fn.executable("convert") == 1 and vim.fn.has("win32") == 0 then
+      M._magick = "convert"
+    else
+      M._magick = false
+    end
+  end
+  return M._magick or nil
+end
+
+local function short_error(msg, code)
+  msg = (msg or ""):gsub("^curl: %(%d+%) ", "")
+  local http = msg:match("error: (%d%d%d)")
+  if http then
+    return "HTTP " .. http
+  end
+  msg = msg:match("[^\n]*$") or msg
+  if msg == "" then
+    msg = "exit code " .. tostring(code)
+  end
+  if #msg > 80 then
+    msg = msg:sub(1, 77) .. "..."
+  end
+  return msg
+end
+
+-- ---------------------------------------------------------------------------
+-- step 1: the original file
+-- ---------------------------------------------------------------------------
+
+local downloading = {} ---@type table<string, fun(err: string|nil)[]>
+
+-- Answers that mean "there is no such image here", as opposed to "could not
+-- find out". Some storage services say 403 for a missing object.
+local NOT_THERE = { [403] = true, [404] = true, [410] = true }
+
+---@param url string
+---@param cb fun(err: string|nil, path: string|nil, miss: boolean|nil)  miss: the server said it is not there
+local function ensure_original(url, cb)
+  local path = M.original_path(url)
+  if is_local(url) then
+    if exists(path) then
+      return cb(nil, path)
+    end
+    return cb("no such file", nil, true)
+  end
+  if not url:match("^https?://") then
+    return cb("not an http(s) URL")
+  end
+  if exists(path) then
+    return cb(nil, path)
+  end
+  if downloading[url] then
+    table.insert(downloading[url], cb)
+    return
+  end
+  downloading[url] = { cb }
+  local function finish(err, miss)
+    local waiting = downloading[url]
+    downloading[url] = nil
+    for _, f in ipairs(waiting) do
+      f(err, not err and path or nil, err ~= nil and miss == true)
+    end
+  end
+  if vim.fn.executable("curl") ~= 1 then
+    return finish("curl is not installed")
+  end
+  ensure_dir()
+  local tmp = ("%s.part%d"):format(path, uv.os_getpid())
+  local opts = config.options.download
+  local cmd = {
+    "curl", "-fsSL",
+    "--proto", "=http,https", "--proto-redir", "=http,https",
+    "--max-time", tostring(opts.timeout),
+    "--max-filesize", tostring(opts.max_size),
+  }
+  vim.list_extend(cmd, opts.curl_args or {})
+  vim.list_extend(cmd, { "-w", "%{http_code}", "-o", tmp, "--", url })
+  M._stats.downloads = M._stats.downloads + 1
+  run(cmd, function(code, stderr, stdout)
+    if code ~= 0 then
+      os.remove(tmp)
+      local http = tonumber((stdout or ""):match("(%d%d%d)%s*$"))
+      if http and http >= 400 then
+        return finish("HTTP " .. http, NOT_THERE[http] == true)
+      end
+      -- timeout, no network, ...: we do not know whether the image exists
+      return finish(short_error(stderr, code), false)
+    end
+    if not exists(tmp) then
+      os.remove(tmp)
+      return finish("empty response", true)
+    end
+    local info = imginfo.read(tmp)
+    if not info then
+      os.remove(tmp)
+      return finish("not an image", true)
+    end
+    local ok, err = os.rename(tmp, path)
+    if not ok then
+      os.remove(tmp)
+      return finish("cache: " .. tostring(err))
+    end
+    finish(nil)
+  end)
+end
+
+-- ---------------------------------------------------------------------------
+-- step 2: a PNG no larger than a pixel box
+-- ---------------------------------------------------------------------------
+
+local converting = {} ---@type table<string, fun(err: string|nil)[]>
+
+---@param url string
+---@param orig string
+---@param info table
+---@param w integer
+---@param h integer
+---@param cb fun(err: string|nil, path: string|nil)
+local function ensure_variant(url, orig, info, w, h, cb)
+  local out = M.variant_path(url, w, h)
+  if exists(out) then
+    return cb(nil, out)
+  end
+  local magick = M.magick()
+  local rsvg = info.format == "svg" and vim.fn.executable("rsvg-convert") == 1
+  if not magick and not rsvg then
+    if info.format == "png" then
+      -- the terminal scales it; only costs more bytes
+      return cb(nil, orig)
+    end
+    if info.format == "svg" then
+      return cb("rsvg-convert or ImageMagick is needed for SVG")
+    end
+    return cb(("ImageMagick is needed for %s"):format(info.format:upper()))
+  end
+  if converting[out] then
+    table.insert(converting[out], cb)
+    return
+  end
+  converting[out] = { cb }
+  local function finish(err)
+    local waiting = converting[out]
+    converting[out] = nil
+    for _, f in ipairs(waiting) do
+      f(err, not err and out or nil)
+    end
+  end
+  ensure_dir()
+  local tmp = ("%s.part%d.png"):format(out, uv.os_getpid())
+  local cmd
+  if rsvg then
+    -- vector graphics are drawn at the size they are shown, small icons included
+    cmd = { "rsvg-convert", "--keep-aspect-ratio", "-w", tostring(w), "-h", tostring(h), "-o", tmp, orig }
+  else
+    cmd = { magick }
+    if info.format == "svg" then
+      vim.list_extend(cmd, { "-density", "300" })
+    end
+    vim.list_extend(cmd, {
+      "-background", "none",
+      -- an explicit coder: the file's content, not its name, decided the format
+      ("%s:%s[0]"):format(info.format, orig),
+      "-thumbnail", ("%dx%d>"):format(w, h),
+      "png:" .. tmp,
+    })
+  end
+  M._stats.conversions = M._stats.conversions + 1
+  run(cmd, function(code, stderr)
+    if code ~= 0 or not exists(tmp) then
+      os.remove(tmp)
+      return finish("convert: " .. short_error(stderr, code))
+    end
+    local ok, err = os.rename(tmp, out)
+    if not ok then
+      os.remove(tmp)
+      return finish("cache: " .. tostring(err))
+    end
+    finish(nil)
+  end)
+end
+
+-- ---------------------------------------------------------------------------
+-- public
+-- ---------------------------------------------------------------------------
+
+---@class image_preview.Image
+---@field path string     a PNG the terminal can show
+---@field width integer   pixel size of that PNG
+---@field height integer
+---@field orig { path: string, format: string, width: integer|nil, height: integer|nil, bytes: integer }
+---@field url string      where it was loaded from
+
+--- Get an image as a PNG that fits into `w` x `h` pixels.
+---@param url string
+---@param w integer
+---@param h integer
+---@param cb fun(err: string|nil, image: image_preview.Image|nil, miss: boolean|nil)
+function M.get(url, w, h, cb)
+  w, h = math.max(1, math.floor(w)), math.max(1, math.floor(h))
+  ensure_original(url, function(err, orig, miss)
+    if err then
+      return cb(err, nil, miss)
+    end
+    local info = imginfo.read(orig)
+    if not info then
+      return cb("not an image")
+    end
+    local _, st = exists(orig)
+    ensure_variant(url, orig, info, w, h, function(err2, path)
+      if err2 then
+        return cb(err2)
+      end
+      local pinfo = imginfo.read(path)
+      if not pinfo or pinfo.format ~= "png" or not pinfo.width then
+        return cb("convert: bad output")
+      end
+      cb(nil, {
+        url = url,
+        path = path,
+        width = pinfo.width,
+        height = pinfo.height,
+        orig = {
+          path = orig,
+          format = info.format,
+          width = info.width,
+          height = info.height,
+          bytes = st and st.size or 0,
+        },
+      })
+    end)
+  end)
+end
+
+-- ---------------------------------------------------------------------------
+-- several candidate URLs for one image (two CDNs, say)
+-- ---------------------------------------------------------------------------
+
+local winners = {} ---@type table<string, string>  candidates joined -> the URL that had the image
+
+local function winner_file(key)
+  return ("%s/%s.hit"):format(config.cache_dir(), vim.fn.sha256(key))
+end
+
+--- The candidate that had the image last time, if we remember one.
+---@param candidates string[]
+---@return string|nil
+function M.remembered(candidates)
+  local key = table.concat(candidates, "\n")
+  local url = winners[key]
+  if url == nil then
+    url = vim.trim(util.read_file(winner_file(key), 8192) or "")
+    winners[key] = url -- "" when there is nothing on disk either
+  end
+  if url ~= "" and vim.tbl_contains(candidates, url) then
+    return url
+  end
+  return nil
+end
+
+local function remember(candidates, url)
+  local key = table.concat(candidates, "\n")
+  if winners[key] == url then
+    return
+  end
+  winners[key] = url
+  ensure_dir()
+  local f = io.open(winner_file(key), "w")
+  if f then
+    f:write(url, "\n")
+    f:close()
+  end
+end
+
+--- Is this image already known to exist (so that views can make room for it
+--- before it is loaded)?
+---@param candidates string[]
+function M.known(candidates)
+  if #candidates == 1 then
+    return (exists(M.original_path(candidates[1])))
+  end
+  return M.remembered(candidates) ~= nil
+end
+
+--- Like get(), for a list of URLs of which one should have the image. They
+--- are tried in order; the next one only after the server said "not there".
+--- Any other failure ends the search with that error, because then we do not
+--- know. The URL that worked is remembered and tried first from then on.
+---@param candidates string[]
+---@param w integer
+---@param h integer
+---@param cb fun(err: string|nil, image: image_preview.Image|nil, miss: boolean|nil)  miss: none of them has it
+function M.get_any(candidates, w, h, cb)
+  if #candidates == 0 then
+    return cb("no URL", nil, true)
+  end
+  if #candidates == 1 then
+    return M.get(candidates[1], w, h, cb)
+  end
+  local order = {}
+  local first = M.remembered(candidates)
+  if first then
+    order[1] = first
+  end
+  for _, url in ipairs(candidates) do
+    if url ~= first then
+      order[#order + 1] = url
+    end
+  end
+  local function try(i, last_err)
+    if i > #order then
+      return cb(last_err or "not found", nil, true)
+    end
+    M.get(order[i], w, h, function(err, image, miss)
+      if not err then
+        remember(candidates, order[i])
+        return cb(nil, image)
+      end
+      if miss then
+        return try(i + 1, err)
+      end
+      cb(err, nil, false)
+    end)
+  end
+  try(1)
+end
+
+--- Remove everything in the cache directory. Returns the number of files removed.
+function M.clear_cache()
+  winners = {}
+  local dir = config.cache_dir()
+  local n = 0
+  local handle = uv.fs_scandir(dir)
+  if not handle then
+    return 0
+  end
+  while true do
+    local name, typ = uv.fs_scandir_next(handle)
+    if not name then
+      break
+    end
+    if typ == "file" and name:match("^%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x") then
+      if os.remove(dir .. "/" .. name) then
+        n = n + 1
+      end
+    end
+  end
+  return n
+end
+
+M._stats = { downloads = 0, conversions = 0 }
+
+--- Forget remembered winners in memory, as a new session would (for tests).
+function M._forget()
+  winners = {}
+end
+
+return M

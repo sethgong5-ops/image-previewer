@@ -1,0 +1,310 @@
+local H = require("harness")
+local T = require("helpers")
+local inline = require("image_preview.inline")
+local loader = require("image_preview.loader")
+
+local api = vim.api
+local P = "\244\142\187\174"
+
+local function open(path)
+  vim.cmd("silent! %bwipeout!")
+  vim.cmd("edit " .. vim.fn.fnameescape(path))
+  return api.nvim_get_current_buf()
+end
+
+--- extmarks of the inline namespace: { [lnum] = virt_lines }
+local function marks(buf)
+  local out = {}
+  for _, m in ipairs(api.nvim_buf_get_extmarks(buf, inline.ns, 0, -1, { details = true })) do
+    out[m[2] + 1] = m[4].virt_lines
+  end
+  return out
+end
+
+local function text_of(virt_line)
+  local s = ""
+  for _, chunk in ipairs(virt_line) do
+    s = s .. chunk[1]
+  end
+  return s
+end
+
+local function settled(buf)
+  return function()
+    for _, vl in pairs(marks(buf)) do
+      if text_of(vl[1]):find("⋯", 1, true) then
+        return false
+      end
+    end
+    return true
+  end
+end
+
+H.describe("inline thumbnails", function()
+  T.serve()
+
+  H.it("reserves three rows under every image line at once, then fills them", function()
+    T.fresh()
+    T.add_getimg()
+    local dir = T.project_copy()
+    local buf = open(dir .. "/src/constants.ts")
+    require("image_preview").inline("on")
+
+    local m = marks(buf)
+    local lnums = vim.tbl_keys(m)
+    table.sort(lnums)
+    H.eq({ 5, 6, 7, 8, 9, 10 }, lnums)
+    for _, l in ipairs(lnums) do
+      H.eq(3, #m[l], "rows reserved under line " .. l)
+    end
+    H.match("⋯ hero", text_of(m[5][1]))
+
+    H.wait(settled(buf), "images to load")
+    m = marks(buf)
+    -- hero is 1200x630; with 10x20 cells and 3 rows that is 60px high, 114px wide -> 12 cells
+    local hero = m[5]
+    for r = 1, 3 do
+      H.eq("  ", hero[r][1][1], "indent like the code")
+      local chunk = hero[r][2]
+      H.eq(12, vim.fn.strdisplaywidth(chunk[1]))
+      H.ok(vim.startswith(chunk[1], P), "placeholder text")
+      H.match("^ImagePreviewId%d+$", chunk[2])
+    end
+    -- the highlight group's foreground colour is the image id sent to the terminal
+    local hl = hero[1][2][2]
+    local id = tonumber(hl:match("%d+$"))
+    H.eq(id, api.nvim_get_hl(0, { name = hl }).fg)
+    H.match(("\27_Ga=T,U=1,q=2,f=100,t=f,i=%d,c=12,r=3;"):format(id), T.written())
+  end)
+
+  H.it("sizes thumbnails by aspect ratio and caps the width", function()
+    T.fresh()
+    T.add_getimg()
+    local dir = T.project_copy()
+    local buf = open(dir .. "/src/pages/Home.tsx")
+    inline.enable(buf)
+    H.wait(settled(buf), "images to load")
+    local m = marks(buf)
+    H.eq(12, vim.fn.strdisplaywidth(m[4][1][2][1]), "hero 1200x630")
+    -- wide.png is 1600x200: capped at 24 cells, which makes it 2 rows high (1 would be 30px, it needs 30/20)
+    H.eq(24, vim.fn.strdisplaywidth(m[5][1][2][1]), "wide 1600x200")
+    H.ok(vim.startswith(m[5][2][2][1], P), "second row drawn")
+    H.eq(string.rep(" ", 24), m[5][3][2][1], "third row blank")
+  end)
+
+  H.it("shows what failed in one row, without an image", function()
+    T.fresh()
+    T.add_getimg()
+    local dir = T.project_copy()
+    local buf = open(dir .. "/src/constants.ts")
+    inline.enable(buf)
+    H.wait(settled(buf), "images to load")
+    local m = marks(buf)
+    H.eq(1, #m[9])
+    H.eq("  ✗ notFound: HTTP 404", text_of(m[9][1]))
+    H.eq("DiagnosticError", m[9][1][2][2])
+  end)
+
+  H.it("uses the resolver for getImg(\"uuid\") lines", function()
+    T.fresh()
+    T.add_getimg()
+    local dir = T.project_copy()
+    local buf = open(dir .. "/src/constants.ts")
+    inline.enable(buf)
+    H.wait(settled(buf), "images to load")
+    local m = marks(buf)
+    -- coupon.png is 600x240 -> 60px high is 150px wide -> 15 cells
+    H.eq(15, vim.fn.strdisplaywidth(m[10][1][2][1]))
+    H.eq(1, T.requests("/coupon.png"))
+  end)
+
+  H.it("puts several images of one line side by side", function()
+    T.fresh()
+    local base = T.serve()
+    local buf = open(vim.fn.tempname() .. ".ts")
+    api.nvim_buf_set_lines(buf, 0, -1, false, {
+      ("const pair = [\"%s/hero.png\", \"%s/avatar.jpg\"];"):format(base, base),
+    })
+    inline.enable(buf)
+    H.wait(settled(buf), "images to load")
+    local row = marks(buf)[1][1]
+    H.eq(3, #row)
+    H.eq(12, vim.fn.strdisplaywidth(row[1][1]))
+    H.eq(" ", row[2][1])
+    H.eq(6, vim.fn.strdisplaywidth(row[3][1]), "avatar is square: 3 rows = 60px = 6 cells")
+    H.ok(row[1][2] ~= row[3][2], "each image has its own id")
+  end)
+
+  H.it("only loads images near the window", function()
+    T.fresh()
+    local base = T.serve()
+    T.clear_log()
+    local lines = { ('a = "%s/hero.png"'):format(base) }
+    for _ = 1, 300 do
+      lines[#lines + 1] = "// filler"
+    end
+    lines[#lines + 1] = ('z = "%s/bg.png"'):format(base)
+    local buf = open(vim.fn.tempname() .. ".ts")
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    api.nvim_win_set_cursor(0, { 1, 0 })
+    inline.enable(buf)
+    H.wait(function()
+      local e = loader.peek(base .. "/hero.png", "thumb")
+      return e and e.status == "ready"
+    end, "first image")
+    vim.wait(200)
+    H.eq(nil, loader.peek(base .. "/bg.png", "thumb"), "far away image not requested")
+    H.eq(0, T.requests("/bg.png"))
+    H.eq(3, #marks(buf)[302], "but its rows are reserved")
+
+    -- scrolling there loads it
+    api.nvim_win_set_cursor(0, { 302, 0 })
+    vim.cmd("normal! zz")
+    api.nvim_exec_autocmds("WinScrolled", {})
+    H.wait(function()
+      local e = loader.peek(base .. "/bg.png", "thumb")
+      return e and e.status == "ready"
+    end, "image after scrolling")
+    H.wait(function()
+      return vim.startswith(marks(buf)[302][1][1][1], P)
+    end, "thumbnail after scrolling")
+  end)
+
+  H.it("follows edits", function()
+    T.fresh()
+    local base = T.serve()
+    local buf = open(vim.fn.tempname() .. ".ts")
+    api.nvim_buf_set_lines(buf, 0, -1, false, { "// nothing yet" })
+    inline.enable(buf)
+    H.eq({}, marks(buf))
+    api.nvim_buf_set_lines(buf, 1, 1, false, { ('logo = "%s/logo.svg"'):format(base) })
+    api.nvim_exec_autocmds("TextChanged", { buffer = buf })
+    H.wait(function()
+      return marks(buf)[2] ~= nil
+    end, "mark after typing")
+    api.nvim_buf_set_lines(buf, 1, 2, false, {})
+    api.nvim_exec_autocmds("TextChanged", { buffer = buf })
+    H.wait(function()
+      return next(marks(buf)) == nil
+    end, "mark gone after deleting the line")
+  end)
+
+  H.it("picks up a resolver added later (as a project's .nvim.lua would)", function()
+    T.fresh()
+    local dir = T.project_copy()
+    local buf = open(dir .. "/src/constants.ts")
+    inline.enable(buf)
+    H.eq(nil, marks(buf)[10])
+    vim.fn.writefile({
+      'require("image_preview").add_resolver({',
+      '  name = "getImg",',
+      [[  pattern = "getImg%(%s*[\"']([%w%-]+)[\"']%s*%)",]],
+      '  resolve = function(id) return "http://127.0.0.1:' .. T.port() .. '/coupon.png" end,',
+      "})",
+    }, dir .. "/.nvim.lua")
+    vim.cmd("source " .. vim.fn.fnameescape(dir .. "/.nvim.lua"))
+    H.ok(marks(buf)[10] ~= nil, "line with getImg() now has a thumbnail")
+  end)
+
+  H.it("toggles off and on with :ImgInline", function()
+    T.fresh()
+    local dir = T.project_copy()
+    local buf = open(dir .. "/src/constants.ts")
+    vim.cmd("ImgInline")
+    H.ok(inline.is_enabled(buf))
+    H.ok(next(marks(buf)) ~= nil)
+    vim.cmd("ImgInline")
+    H.ok(not inline.is_enabled(buf))
+    H.eq({}, marks(buf))
+    vim.cmd("ImgInline on")
+    vim.cmd("ImgInline off")
+    H.eq({}, marks(buf))
+  end)
+
+  H.it("retries failures on :ImgInline refresh", function()
+    T.fresh()
+    local base = T.serve()
+    local buf = open(vim.fn.tempname() .. ".ts")
+    api.nvim_buf_set_lines(buf, 0, -1, false, { ('x = "%s/late.png"'):format(base) })
+    inline.enable(buf)
+    H.wait(settled(buf), "the failure")
+    H.match("HTTP 404", text_of(marks(buf)[1][1]))
+    vim.fn.system({ "cp", T.images .. "/bg.png", T.images .. "/late.png" })
+    vim.cmd("ImgInline refresh")
+    H.wait(function()
+      local m = marks(buf)[1]
+      return m and #m == 3 and vim.startswith(m[1][1][1], P)
+    end, "image after refresh")
+    os.remove(T.images .. "/late.png")
+  end)
+
+  H.it("falls back to a text line when the terminal cannot draw", function()
+    T.fresh({ backend = "none" })
+    local dir = T.project_copy()
+    local buf = open(dir .. "/src/constants.ts")
+    inline.enable(buf)
+    local m = marks(buf)
+    H.eq(1, #m[5])
+    H.eq("  ▨ hero", text_of(m[5][1]))
+    H.eq("", T.written())
+  end)
+
+  H.it("sends bytes instead of a path over SSH, and wraps for tmux", function()
+    T.fresh({ transfer = "direct" })
+    local old = vim.env.TMUX
+    vim.env.TMUX = "/tmp/tmux-0/default,1,0"
+    local base = T.serve()
+    local buf = open(vim.fn.tempname() .. ".ts")
+    api.nvim_buf_set_lines(buf, 0, -1, false, { ('x = "%s/bg.png"'):format(base) })
+    inline.enable(buf)
+    H.wait(settled(buf), "image")
+    vim.env.TMUX = old
+    H.match("^\27Ptmux;\27\27_Ga=T,U=1,q=2,f=100,t=d,i=%d+,c=6,r=3,m=[01];", T.written())
+  end)
+  H.it("announces each image once, when its file is there", function()
+    T.fresh()
+    T.add_getimg()
+    local dir = T.project_copy()
+    local seen = {}
+    local group = api.nvim_create_augroup("image_preview_test", { clear = true })
+    api.nvim_create_autocmd("User", {
+      group = group,
+      pattern = "ImagePreviewLoaded",
+      callback = function(ev)
+        seen[#seen + 1] = ev.data
+        error("a listener that fails") -- must not disturb anything
+      end,
+    })
+    local buf = open(dir .. "/src/constants.ts")
+    inline.enable(buf)
+    H.wait(function()
+      return #seen >= 5
+    end, "the events")
+    vim.wait(100)
+    for _ = 1, 3 do
+      inline._render(buf)
+    end
+    vim.wait(100)
+    H.eq(5, #seen, "hero, avatar, logo, the empty gif and the coupon: once each, the 404 not at all")
+    table.sort(seen, function(a, b)
+      return a.lnum < b.lnum
+    end)
+    local first = seen[1]
+    H.eq({ 5, buf, "png" }, { first.lnum, first.buf, first.format })
+    H.match("/hero%.png$", first.url)
+    H.eq(dir .. "/src/constants.ts", first.file)
+    H.eq(vim.fn.getfsize(T.images .. "/hero.png"), vim.fn.getfsize(first.path), "the file as downloaded, not the thumbnail")
+    H.eq("jpeg", seen[2].format)
+    H.eq("svg", seen[3].format)
+    -- drawing went on although the listener failed
+    H.eq(3, #marks(buf)[5])
+    H.ok(vim.startswith(vim.trim(text_of(marks(buf)[5][1])), P))
+    -- again after the view was switched off and on, since that is a new showing
+    inline.disable(buf)
+    inline.enable(buf)
+    H.wait(function()
+      return #seen >= 10
+    end, "the events of the second showing")
+    api.nvim_del_augroup_by_id(group)
+  end)
+end)
