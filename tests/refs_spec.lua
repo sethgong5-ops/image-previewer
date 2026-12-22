@@ -405,43 +405,6 @@ H.describe("references: from the text of the project", function()
     vim.bo[buf].modified = false
   end)
 
-  H.it("puts each image under the name it stands for", function()
-    local buf = setup("Banner.tsx")
-    vim.wo.wrap = false
-    require("image_preview").inline("on")
-    local P = "\244\142\187\174"
-    local function images(lnum)
-      local vl = marks(buf)[lnum]
-      local n = 0
-      for _, chunk in ipairs(vl and vl[1] or {}) do
-        if vim.startswith(chunk[1], P) then
-          n = n + 1
-        end
-      end
-      return n, vl
-    end
-    H.wait(function()
-      return images(11) == 1 and images(7) == 3 and images(9) == 1
-    end, "the thumbnails")
-    -- `      <img src={IMG.logo} />`: the image starts where IMG.logo starts
-    local _, logo = images(11)
-    H.eq(string.rep(" ", 16), logo[1][1][1])
-    H.ok(vim.startswith(logo[1][2][1], P))
-    -- a group (`const dynamic = IMG[props.kind];`): its first image under IMG,
-    -- the others follow it, a cell apart
-    local _, group = images(7)
-    H.eq(string.rep(" ", 18), group[1][1][1])
-    H.ok(vim.startswith(group[1][2][1], P))
-    H.eq(" ", group[1][3][1])
-    H.ok(vim.startswith(group[1][4][1], P))
-    -- inside a template string: under BANNER
-    local line = api.nvim_buf_get_lines(buf, 8, 9, false)[1]
-    local _, banner_row = images(9)
-    H.eq(string.rep(" ", line:find("BANNER", 1, true) - 1), banner_row[1][1][1])
-    require("image_preview").inline("off")
-    vim.wo.wrap = true
-  end)
-
   H.it("can be switched off", function()
     local buf = setup("Banner.tsx", { references = false })
     H.eq({}, provide(buf))

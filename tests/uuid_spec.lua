@@ -329,13 +329,13 @@ H.describe("uuid: inline thumbnails", function()
     H.wait(loaded({ m }), "the timeout", 6000)
     inline._render(buf)
     H.eq("error", loader.peek(m, "thumb").status)
-    H.match("^%s*✗ bell: ", text_of(marks(buf)[1][1]))
+    H.match("^✗ bell: ", text_of(marks(buf)[1][1]))
     -- once the network is fine again, a refresh gets the image
     config.setup({ download = { timeout = 20 }, uuid = { urls = T.cdn_templates() } })
     vim.cmd("ImgInline refresh")
     H.wait(function()
       local mm = marks(buf)[1]
-      return mm and #mm == 3 and vim.startswith(vim.trim(text_of(mm[1])), P)
+      return mm and #mm == 3 and vim.startswith(mm[1][1][1], P)
     end, "the image after refresh")
   end)
 
@@ -348,7 +348,7 @@ H.describe("uuid: inline thumbnails", function()
     require("image_preview").setup({ uuid = { urls = T.cdn_templates() } }) -- as .nvim.lua would
     H.wait(function()
       local m = marks(buf)[1]
-      return m and #m == 3 and vim.startswith(vim.trim(text_of(m[1])), P)
+      return m and #m == 3 and vim.startswith(m[1][1][1], P)
     end, "thumbnail after setup")
   end)
 end)
