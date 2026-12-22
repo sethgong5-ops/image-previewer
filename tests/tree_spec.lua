@@ -545,16 +545,63 @@ H.describe("directory tree: definitions and uses", function()
     H.eq(1, open_files, "only this file is open")
   end)
 
-  H.it("starts at the top when the file is not in the tree, or when told not to", function()
+  H.it("goes to the directory of a file that has no images itself", function()
     local dir = T.project_copy()
     local closed = { "▸ constants.ts", "▾ components/", "  ▸ Banner.tsx", "▾ pages/", "  ▸ Home.tsx" }
-    -- a file without images
     local st = open_from(dir .. "/src/components/Button.tsx", { 1, 0 }, dir .. "/src")
+    H.eq(closed, lines(st.tree_buf), "no file is opened for it")
+    H.eq("▾ components/", cursor_row(st))
+    H.eq(nil, st.reveal)
+    -- beside it, what is in that directory
+    H.wait(preview_settled(st), "the grid")
+    local text = table.concat(lines(st.prev_buf), "\n")
+    H.match("bannerBg%s+promo", text)
+    H.ok(not text:find("avatar", 1, true), "not the images of other directories")
+    -- deeper down, where no directory has images: the nearest one above that has
+    vim.fn.mkdir(dir .. "/src/pages/admin/users", "p")
+    vim.fn.writefile({ "export const n = 1;" }, dir .. "/src/pages/admin/users/List.tsx")
+    st = open_from(dir .. "/src/pages/admin/users/List.tsx", { 1, 0 }, dir .. "/src")
+    H.eq(closed, lines(st.tree_buf))
+    H.eq("▾ pages/", cursor_row(st))
+    -- right in the directory that is shown: there is nothing to go to
+    vim.fn.writefile({ "export const n = 1;" }, dir .. "/src/plain.ts")
+    st = open_from(dir .. "/src/plain.ts", { 1, 0 }, dir .. "/src")
     H.eq(closed, lines(st.tree_buf))
     H.eq(1, api.nvim_win_get_cursor(st.tree_win)[1])
     H.eq(nil, st.reveal)
+  end)
+
+  H.it("opens a closed directory for a file without images, in a project with very many files", function()
+    reset()
+    T.fresh()
+    require("image_preview.index").reset()
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir .. "/many/deep", "p")
+    vim.fn.mkdir(dir .. "/many/other", "p")
+    for i = 1, 205 do
+      vim.fn.writefile({ ('export const P%d = "%s/hero.png";'):format(i, T.serve()) }, ("%s/many/%sf%d.ts"):format(dir, i % 2 == 0 and "deep/" or "", i))
+    end
+    vim.fn.writefile({ ('export const Q = "%s/bg.png";'):format(T.serve()) }, dir .. "/many/other/g.ts")
+    vim.fn.writefile({ "export const n = 1;" }, dir .. "/many/deep/none.ts")
+    vim.o.columns, vim.o.lines = 120, 40
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/many/deep/none.ts"))
+    local st = require("image_preview").tree(dir)
+    H.wait(function()
+      tree._render_tree(st)
+      return not st.scanning and st.uses_ready and st.pending == 0
+    end, "the index")
+    H.eq("▾ deep/", cursor_row(st))
+    local text = table.concat(lines(st.tree_buf), "\n")
+    H.match("▸ f200.ts", text, "the files beside it are listed")
+    H.match("▸ other/", text, "other directories stay closed")
+    H.ok(not text:find("defined here", 1, true), "no file is opened")
+  end)
+
+  H.it("starts at the top when the file is outside the directory given, or when told not to", function()
+    local dir = T.project_copy()
+    local closed = { "▸ constants.ts", "▾ components/", "  ▸ Banner.tsx", "▾ pages/", "  ▸ Home.tsx" }
     -- a file outside the directory that is shown
-    st = open_from(dir .. "/src/components/Banner.tsx", { 1, 0 }, dir .. "/src/pages")
+    local st = open_from(dir .. "/src/components/Banner.tsx", { 1, 0 }, dir .. "/src/pages")
     H.eq(nil, st.reveal)
     H.ok(not table.concat(lines(st.tree_buf), "\n"):find("Banner", 1, true))
     H.eq(1, api.nvim_win_get_cursor(st.tree_win)[1])
@@ -562,6 +609,44 @@ H.describe("directory tree: definitions and uses", function()
     st = open_from(dir .. "/src/components/Banner.tsx", { 1, 0 }, dir .. "/src", { tree = { reveal = false } })
     H.eq(closed, lines(st.tree_buf))
     H.eq(1, api.nvim_win_get_cursor(st.tree_win)[1])
+  end)
+
+  H.it("without a directory, shows the project of a file that is outside the current directory", function()
+    local dir = T.project_copy()
+    local real = vim.loop.fs_realpath(dir)
+    local elsewhere = vim.fn.tempname()
+    vim.fn.mkdir(elsewhere, "p")
+    local back = vim.fn.getcwd()
+    local ok, err = pcall(function()
+      vim.cmd("cd " .. vim.fn.fnameescape(elsewhere))
+      -- no project marker above the file: the directory the file is in
+      local st = open_from(dir .. "/src/components/Banner.tsx", { 1, 0 }, nil)
+      H.eq(real .. "/src/components", st.dir)
+      H.eq("▾ Banner.tsx", cursor_row(st))
+      -- with one: the project, opened on the file
+      vim.fn.writefile({ "{}" }, dir .. "/package.json")
+      st = open_from(dir .. "/src/components/Banner.tsx", { 1, 0 }, nil)
+      H.eq(real, st.dir)
+      H.eq("▾ Banner.tsx", cursor_row(st))
+      H.match("▾ src/", lines(st.tree_buf)[1])
+      -- a directory that is given is shown as it is
+      st = open_from(dir .. "/src/components/Banner.tsx", { 1, 0 }, elsewhere)
+      H.eq(vim.loop.fs_realpath(elsewhere), st.dir)
+      -- a file inside the current directory: the current directory, as before
+      vim.cmd("cd " .. vim.fn.fnameescape(dir .. "/src"))
+      st = open_from(dir .. "/src/components/Banner.tsx", { 1, 0 }, nil)
+      H.eq(real .. "/src", st.dir)
+      H.eq("▾ Banner.tsx", cursor_row(st))
+      -- no file in the window: the current directory
+      reset()
+      st = require("image_preview").tree()
+      H.eq(real .. "/src", st.dir)
+    end)
+    reset()
+    vim.cmd("cd " .. vim.fn.fnameescape(back))
+    if not ok then
+      error(err, 0)
+    end
   end)
 
   H.it("does not pull the cursor back once the user has moved it", function()
@@ -589,6 +674,18 @@ H.describe("directory tree: definitions and uses", function()
     st.placed = api.nvim_win_get_cursor(st.tree_win)[1]
     tree._render_tree(st)
     H.eq("▾ Banner.tsx", cursor_row(st))
+  end)
+
+  H.it("finds a file in directories named like routes: [id], (group), with spaces", function()
+    local dir = T.project_copy()
+    local route = dir .. "/src/app/[id]/(shop)/my page"
+    vim.fn.mkdir(route, "p")
+    vim.fn.writefile({ ('export const cover = "%s/hero.png";'):format(T.serve()) }, route .. "/page.tsx")
+    vim.fn.writefile({ "export const n = 1;" }, route .. "/layout.tsx")
+    local st = open_from(route .. "/page.tsx", { 1, 0 }, dir .. "/src")
+    H.eq("cover", cursor_row(st))
+    st = open_from(route .. "/layout.tsx", { 1, 0 }, dir .. "/src")
+    H.eq("▾ my page/", cursor_row(st))
   end)
 
   H.it("finds the file through symbolic links", function()

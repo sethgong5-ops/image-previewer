@@ -335,6 +335,16 @@ require("image_preview.images").add_holder(function()
   return held
 end)
 
+-- One switch for all buffers: while it is on, every buffer that holds a
+-- file gets thumbnails as soon as a window shows it.
+local everywhere = false
+
+--- Does the switch apply to this buffer? Only to ordinary buffers: not to
+--- the tree, a terminal, help, the quickfix list and the like.
+local function ordinary(buf)
+  return api.nvim_buf_is_valid(buf) and api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == ""
+end
+
 local function setup_global()
   if global_group then
     return
@@ -345,6 +355,16 @@ local function setup_global()
     callback = function(ev)
       if ev.event == "VimResized" then
         term.reset()
+      end
+      if ev.event == "BufWinEnter" and everywhere and not state[ev.buf] then
+        -- a moment later: a plugin that opens a window of its own (the tree
+        -- does) has said by then what kind of buffer it is
+        local buf = ev.buf
+        vim.schedule(function()
+          if everywhere and not state[buf] and ordinary(buf) and #vim.fn.win_findbuf(buf) > 0 then
+            M.enable(buf)
+          end
+        end)
       end
       for _, buf in ipairs(visible_buffers()) do
         state[buf].soon.call()
@@ -435,6 +455,31 @@ function M.toggle(buf)
     M.enable(buf)
   end
   return M.is_enabled(buf)
+end
+
+--- The switch for all buffers. On: every file buffer a window shows now
+--- gets thumbnails, and so does every one shown later. Off: none has.
+---@param on boolean
+function M.set_everywhere(on)
+  everywhere = on and true or false
+  if everywhere then
+    setup_global()
+    for _, win in ipairs(api.nvim_list_wins()) do
+      local buf = api.nvim_win_get_buf(win)
+      if not state[buf] and ordinary(buf) then
+        M.enable(buf)
+      end
+    end
+  else
+    for _, buf in ipairs(vim.tbl_keys(state)) do
+      M.disable(buf)
+    end
+  end
+  return everywhere
+end
+
+function M.is_everywhere()
+  return everywhere
 end
 
 --- Scan again and retry what failed.

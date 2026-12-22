@@ -78,30 +78,39 @@ sleep 6
 keys() { DISPLAY=$display kitty @ --to "$sock" send-text "$1"; sleep "${2:-3}"; }
 shot() { DISPLAY=$display import -window root "$out/$1.png"; echo "saved $out/$1.png"; }
 
-keys ':source .nvim.lua\r:ImgInline\r' 4; keys ':echo ""\r' 1; shot inline
+keys ':source .nvim.lua\r:ImgInline on\r' 4; keys ':echo ""\r' 1; shot inline
 keys '7\x05' 2;                                                 shot inline-scrolled
-keys ':ImgInline off\r' 2;                                      shot inline-off
+# one switch for all buffers: the next file has thumbnails without asking again
+keys ':edit src/components/Banner.tsx\r' 3; keys ':echo ""\r' 1; shot inline-next
+keys ':edit src/constants.ts\r' 2
+keys ':ImgInline off\r' 2; keys ':echo ""\r' 1;                  shot inline-off
 # the tree opens on the file it is called from, on the image of the cursor's line
 keys ':5\r:ImgTree src\r' 4; keys ':echo ""\r' 1;               shot tree
 keys 'k' 2;                                                     shot tree-grid
 keys '\tE' 3;                                                   shot tree-thumbs
 keys 'q' 1
+# from a file without images: the tree goes to the directory the file is in
+keys ':edit src/components/Button.tsx\r:ImgTree src\r' 4; keys ':echo ""\r' 1; shot tree-dir
+keys 'q' 1
 # a project that refers to images by uuid, with two CDNs configured in its .nvim.lua
-keys ":cd $work/uuidproj\r:source .nvim.lua\r:edit src/icons.ts\r:ImgInline\r" 5; keys ':echo ""\r' 1; shot uuid-inline
+keys ":cd $work/uuidproj\r:source .nvim.lua\r:edit src/icons.ts\r:ImgInline on\r" 5; keys ':echo ""\r' 1; shot uuid-inline
 keys ':ImgTree .\r' 4; keys 'E' 3;                              shot uuid-tree
 keys 'q' 1
-keys ":cd $work/usageproj\r:source .nvim.lua\r:edit src/Banner.tsx\r:ImgInline\r" 5; keys ':echo ""\r' 1; shot refs-inline
-keys ":edit src/Gallery.tsx\r:ImgInline\r" 4; keys '8\x05' 2; keys ':echo ""\r' 1;                          shot refs-groups
+keys ":cd $work/usageproj\r:source .nvim.lua\r:edit src/Banner.tsx\r:ImgInline on\r" 5; keys ':echo ""\r' 1; shot refs-inline
+keys ":edit src/Gallery.tsx\r:ImgInline on\r" 4; keys '8\x05' 2; keys ':echo ""\r' 1;                          shot refs-groups
 keys ':12\r:ImgGroup\r' 4; keys ':echo ""\r' 1;                                                           shot refs-group
 keys 'q' 1
 keys ':edit src/Banner.tsx\r:11\r:ImgTree .\r' 5; keys ':echo ""\r' 1;                                   shot refs-tree
 keys 'gg/constants.ts\r' 1; keys '\r' 2; keys '\t' 3; keys ':echo ""\r' 1;                                shot refs-tree-thumbs
 keys 'q' 1
+# from a file outside the current directory, with no directory given: its project
+keys ":cd $work/uuidproj\r:ImgTree\r" 5; keys ':echo ""\r' 1; shot tree-outside
+keys 'q' 1
 # Animations. Two screenshots a moment apart: every animated image on screen
 # must differ between them, wherever the cursor is; with animation turned
 # off nothing may differ.
 moved() { echo "$1: $(compare -metric AE "$out/$1-1.png" "$out/$1-2.png" null: 2>&1) pixels changed between the two screenshots"; }
-keys ":cd $work/animproj\r:edit src/anims.ts\r:ImgInline\r" 6; keys ':echo ""\r' 1; shot anim-inline-1; sleep 0.3; shot anim-inline-2; moved anim-inline
+keys ":cd $work/animproj\r:edit src/anims.ts\r:ImgInline on\r" 6; keys ':echo ""\r' 1; shot anim-inline-1; sleep 0.3; shot anim-inline-2; moved anim-inline
 keys ':lua require("image_preview").setup({ animation = { enabled = false } })\r:ImgInline refresh\r' 3; keys ':echo ""\r' 1; shot anim-off-1; sleep 0.5; shot anim-off-2; moved anim-off
 keys ':lua require("image_preview").setup({ animation = { enabled = true } })\r:ImgInline refresh\r' 3
 keys ':ImgTree .\r' 4; keys 'E' 2; keys '/sticker\r' 3; keys ':echo ""\r' 1; shot anim-tree-1; sleep 0.3; shot anim-tree-2; moved anim-tree

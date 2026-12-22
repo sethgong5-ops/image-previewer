@@ -11,13 +11,17 @@ command("ImgInline", function(args)
     vim.notify("ImgInline: expected on, off, toggle or refresh", vim.log.levels.ERROR)
     return
   end
-  require("image_preview").inline(action)
+  local on = require("image_preview").inline(action)
+  if action ~= "refresh" then
+    -- one switch for all buffers; say so, the current file may have no image
+    vim.api.nvim_echo({ { on and "ImgInline: on" or "ImgInline: off" } }, false, {})
+  end
 end, {
   nargs = "?",
   complete = function()
     return { "on", "off", "toggle", "refresh" }
   end,
-  desc = "Thumbnails under the lines that refer to an image",
+  desc = "Thumbnails under the lines that refer to an image, in all buffers",
 })
 
 command("ImgTree", function(args)

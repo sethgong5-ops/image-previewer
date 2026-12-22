@@ -97,23 +97,36 @@ function M.remove_resolver(name)
   require("image_preview.inline").redraw_all()
 end
 
---- Thumbnails under the lines of a buffer.
+--- Thumbnails under the lines that refer to an image. Without a buffer
+--- this is one switch for all buffers: on, and every file a window shows
+--- has them, also the files opened later; off, and none has. With a buffer
+--- it only concerns that buffer.
 ---@param action "on"|"off"|"toggle"|"refresh"|nil
 ---@param buf integer|nil
+---@return boolean on
 function M.inline(action, buf)
   autocmds()
   local inline = require("image_preview.inline")
   action = action or "toggle"
-  if action == "on" then
-    inline.enable(buf)
-  elseif action == "off" then
-    inline.disable(buf)
-  elseif action == "refresh" then
+  if action == "refresh" then
     inline.refresh(buf)
-  else
-    inline.toggle(buf)
+    return buf and inline.is_enabled(buf) or inline.is_everywhere()
   end
-  return inline.is_enabled(buf)
+  if buf then
+    if action == "on" then
+      inline.enable(buf)
+    elseif action == "off" then
+      inline.disable(buf)
+    else
+      inline.toggle(buf)
+    end
+    return inline.is_enabled(buf)
+  end
+  if action == "toggle" then
+    -- a buffer that was switched on by itself counts as on
+    return inline.set_everywhere(not (inline.is_everywhere() or inline.is_enabled(0)))
+  end
+  return inline.set_everywhere(action == "on")
 end
 
 --- A tree of a directory: its files, and the images each file refers to.

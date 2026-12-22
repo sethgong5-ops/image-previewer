@@ -333,12 +333,13 @@ local function each_file(node, fn)
   end
 end
 
---- The node of a file, by its path.
-local function find_file(root, path)
+--- The node of a file, by its path, and the deepest directory on the way
+--- to it that is in the tree (nil when that is the root itself).
+local function find_path(root, path)
   if path:sub(1, #root.path + 1) ~= root.path .. "/" then
-    return nil
+    return nil, nil
   end
-  local node = root
+  local node, dir = root, nil
   for part in path:sub(#root.path + 2):gmatch("[^/]+") do
     local found
     for _, c in ipairs(node.children) do
@@ -348,16 +349,21 @@ local function find_file(root, path)
       end
     end
     if not found then
-      return nil
+      return nil, dir
     end
     node = found
+    if node.kind == "dir" and node.count + node.used > 0 then
+      dir = node
+    end
   end
-  return node.kind == "file" and node or nil
+  return node.kind == "file" and node or nil, dir
 end
 
 --- The tree opens on the file it was called from: the way to the file is
 --- opened, and the file itself, and the cursor goes to the file, or to the
---- image on the line the cursor was on there. Nothing else is opened.
+--- image on the line the cursor was on there. A file that has no images is
+--- not in the tree; then the cursor goes to the directory it is in, or the
+--- nearest one above that has images. Nothing else is opened.
 --- The file may only become known later (the index is still being built,
 --- uses are found after names, a uuid has to be asked about), so this runs
 --- before each drawing until everything is known; it stops for good as soon
@@ -365,21 +371,21 @@ end
 ---@return string|nil id  of the row the cursor should go to
 local function reveal(st, pending)
   local r = st.reveal
-  local file
+  local file, near
   for _, path in ipairs(r.paths) do
-    file = find_file(st.root, path)
-    if file then
-      break
+    local f, d = find_path(st.root, path)
+    file, near = file or f, near or d
+  end
+  local function open_way(node)
+    while node and node ~= st.root do
+      node.open = true
+      st.touched[node_id(node)] = true -- stays open when the rows are built again
+      node = node.parent
     end
   end
   local target
   if file and file.count + file.used > 0 then
-    local dir = file.parent
-    while dir and dir ~= st.root do
-      dir.open = true
-      st.touched[node_id(dir)] = true -- stays open when the rows are built again
-      dir = dir.parent
-    end
+    open_way(file.parent)
     file.open = true
     ensure_children(file, st.eager)
     target = file
@@ -400,6 +406,10 @@ local function reveal(st, pending)
       on_line.parent.open = true
       target = on_line
     end
+  elseif near then
+    -- the file has no images: the directory it is in, with what is in it
+    open_way(near)
+    target = near
   end
   if not st.scanning and st.uses_ready and pending == 0 then
     st.reveal = nil -- nothing more will turn up
@@ -1156,6 +1166,29 @@ local function close(st)
   end
 end
 
+--- With no directory given the tree shows the current directory. A file
+--- that is being edited somewhere else is not in there, so for such a file
+--- the tree shows the project the file belongs to instead (see
+--- index.root_for), or its directory when it belongs to none.
+function M._project_of_buffer()
+  local buf = api.nvim_get_current_buf()
+  local name = api.nvim_buf_get_name(buf)
+  if name == "" or vim.bo[buf].buftype ~= "" then
+    return nil
+  end
+  local file = uv.fs_realpath(vim.fn.fnamemodify(name, ":p"))
+  local cwd = uv.fs_realpath(vim.fn.getcwd())
+  if not file or not cwd or file:sub(1, #cwd + 1) == cwd .. "/" then
+    return nil
+  end
+  local abs = vim.fn.fnamemodify(name, ":p")
+  local shown = vim.fn.getcwd():gsub("/+$", "")
+  if abs:sub(1, #shown + 1) == shown .. "/" then
+    return nil -- inside the current directory, reached through a link
+  end
+  return index.root_for(file)
+end
+
 --- The file in the current window and the cursor's place in it, when the
 --- file is inside the directory. Its path as the tree may know it: with
 --- symbolic links followed, as it is written, and under the directory as it
@@ -1192,6 +1225,9 @@ end
 ---@param only { defs: image_preview.Match[], title: string }|nil  show just these images
 ---@return table|nil state
 function M.open(dir, only)
+  if not dir and not only then
+    dir = M._project_of_buffer()
+  end
   dir = vim.fn.expand(dir or vim.fn.getcwd())
   local real = uv.fs_realpath(dir)
   if not real or vim.fn.isdirectory(real) == 0 then
