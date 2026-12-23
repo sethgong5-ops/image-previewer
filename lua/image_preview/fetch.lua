@@ -59,6 +59,11 @@ end
 -- ---------------------------------------------------------------------------
 -- cache layout:  <dir>/<sha256(url)>            the download, untouched
 --                <dir>/<sha256(url)>-WxH.png    converted to fit W x H pixels
+--
+-- A local file is not copied: it is read where it is. What is made from it
+-- (the PNG that fits the box, the frames of an animation) is kept like that
+-- of a download, under a name that also holds when the file was last changed
+-- and how big it is. So a file that was changed gets new ones.
 -- ---------------------------------------------------------------------------
 
 local function ensure_dir()
@@ -69,16 +74,34 @@ local function ensure_dir()
   return dir
 end
 
-function M.key(url)
-  return vim.fn.sha256(url)
-end
-
 local function is_local(url)
   return url:sub(1, 1) == "/" or url:match("^file://") ~= nil
 end
 
 local function local_path(url)
   return (url:gsub("^file://", ""))
+end
+
+M.is_local = is_local
+
+--- What tells one state of a local file from another: when it was last
+--- changed, and its size. "" for a URL, and for a file that is not there.
+---@param url string
+---@return string
+function M.stamp(url)
+  if not is_local(url) then
+    return ""
+  end
+  local st = uv.fs_stat(local_path(url))
+  if not st or st.type ~= "file" then
+    return ""
+  end
+  return ("%d.%d.%d"):format(st.mtime.sec, st.mtime.nsec or 0, st.size)
+end
+
+function M.key(url)
+  local stamp = M.stamp(url)
+  return vim.fn.sha256(stamp == "" and url or (url .. "\n" .. stamp))
 end
 
 function M.original_path(url)
@@ -327,6 +350,7 @@ function M.get(url, w, h, cb)
         anim = anim.probe(orig, info.format),
         orig = {
           path = orig,
+          stamp = M.stamp(url), -- of a local file: tells it from the file before a change
           format = info.format,
           width = info.width,
           height = info.height,

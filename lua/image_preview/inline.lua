@@ -350,7 +350,8 @@ local function setup_global()
     return
   end
   global_group = api.nvim_create_augroup("image_preview_inline", { clear = true })
-  api.nvim_create_autocmd({ "WinScrolled", "BufWinEnter", "VimResized" }, {
+  -- FocusGained: back from another program, which may have changed an image file
+  api.nvim_create_autocmd({ "WinScrolled", "BufWinEnter", "VimResized", "FocusGained" }, {
     group = global_group,
     callback = function(ev)
       if ev.event == "VimResized" then

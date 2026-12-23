@@ -327,6 +327,67 @@ H.describe("inline thumbnails", function()
     vim.cmd("silent! tabonly!")
   end)
 
+  H.it("shows local files through a resolver for relative paths, and follows a file that changes", function()
+    T.fresh()
+    -- the resolver from the README: the project says how its paths are meant
+    require("image_preview").add_resolver({
+      name = "relative",
+      pattern = [=[["'](%.%.?/[^"']+%.%a+)["']]=],
+      resolve = function(rel, ctx)
+        local images = { png = true, jpg = true, jpeg = true, gif = true, webp = true, svg = true }
+        if not ctx.file or not images[rel:match("%.(%a+)$"):lower()] then
+          return nil
+        end
+        return vim.fn.simplify(vim.fs.dirname(ctx.file) .. "/" .. rel)
+      end,
+    })
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir .. "/src/assets", "p")
+    local function put(name)
+      local f = assert(io.open(dir .. "/src/assets/logo.png", "wb"))
+      f:write(require("image_preview.util").read_file(T.images .. "/" .. name, 10 * 1024 * 1024))
+      f:close()
+    end
+    put("coupon.png")
+    vim.fn.writefile({
+      'import logo from "./assets/logo.png";',
+      'import "./styles.css";',
+      'import gone from "./assets/missing.png";',
+    }, dir .. "/src/App.tsx")
+    local buf = open(dir .. "/src/App.tsx")
+    inline.enable(buf)
+    H.wait(settled(buf), "the local image")
+    local m = marks(buf)
+    H.ok(vim.startswith(m[1][1][1][1], P), "the image under the import")
+    H.eq(nil, m[2], "a file that is not an image is left alone")
+    H.match("no such file", text_of(m[3][1]))
+    local path = dir .. "/src/assets/logo.png"
+    local before = loader.peek(path, "thumb")
+    H.eq(600, before.image.orig.width)
+    local first_hl = m[1][1][1][2]
+    -- the file is replaced by another picture: the next drawing loads it again
+    put("hero.png")
+    H.eq(nil, loader.peek(path, "thumb"), "what was loaded is forgotten")
+    inline._render(buf)
+    H.wait(function()
+      local e = loader.peek(path, "thumb")
+      return e and e.status == "ready"
+    end, "the changed image")
+    H.eq(1200, loader.peek(path, "thumb").image.orig.width)
+    inline._render(buf)
+    H.ok(marks(buf)[1][1][1][2] ~= first_hl, "another image in the terminal")
+    -- a missing file that turns up is found as well
+    local f = assert(io.open(dir .. "/src/assets/missing.png", "wb"))
+    f:write(require("image_preview.util").read_file(T.images .. "/hero.png", 10 * 1024 * 1024))
+    f:close()
+    inline._render(buf)
+    H.wait(function()
+      local row = marks(buf)[3]
+      return row and vim.startswith(row[1][1][1], P)
+    end, "the image that was missing")
+    require("image_preview").remove_resolver("relative")
+  end)
+
   H.it("retries failures on :ImgInline refresh", function()
     T.fresh()
     local base = T.serve()

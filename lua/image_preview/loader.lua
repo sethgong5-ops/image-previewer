@@ -14,6 +14,8 @@ local px_box
 ---@field status "loading"|"ready"|"error"|"missing"   missing: a uuid that turned out not to be an image
 ---@field image image_preview.Image|nil
 ---@field err string|nil
+---@field file string|nil   a local file: its path
+---@field stamp string|nil  and what it looked like when this entry was made (fetch.stamp)
 
 local entries = {} ---@type table<string, image_preview.Entry>
 local listeners = {} ---@type table<integer, fun(key: string, kind: string)>
@@ -54,6 +56,18 @@ local function key(id, kind)
   return kind .. "|" .. id
 end
 
+--- The entry of an image, unless it is of a local file that has changed
+--- since (or has appeared, or is gone): that one is forgotten, so that the
+--- file is read again.
+local function current(k)
+  local e = entries[k]
+  if e and e.file and fetch.stamp(e.file) ~= e.stamp then
+    entries[k] = nil
+    return nil
+  end
+  return e
+end
+
 local function notify(url, kind)
   for _, fn in pairs(listeners) do
     local ok, err = pcall(fn, url, kind)
@@ -72,11 +86,14 @@ end
 function M.get(x, kind)
   local id, candidates, optional = source(x)
   local k = key(id, kind)
-  local e = entries[k]
+  local e = current(k)
   if e then
     return e
   end
   e = { status = "loading" }
+  if #candidates == 1 and fetch.is_local(candidates[1]) then
+    e.file, e.stamp = candidates[1], fetch.stamp(candidates[1])
+  end
   entries[k] = e
   local w, h = px_box(kind)
   fetch.get_any(candidates, w, h, function(err, image, miss)
@@ -101,7 +118,7 @@ end
 ---@param x string|image_preview.Match
 ---@return image_preview.Entry|nil
 function M.peek(x, kind)
-  return entries[key((source(x)), kind)]
+  return current(key((source(x)), kind))
 end
 
 --- Should a view make room for this image before it is loaded? Yes for a

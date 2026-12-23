@@ -43,6 +43,30 @@ cp "$work/uuidproj/.nvim.lua" "$work/usageproj/.nvim.lua"
 # animated images: GIF, WebP and APNG
 cp -r "$root/tests/fixtures/anim-project" "$work/animproj"
 grep -rl PORT "$work/animproj" | xargs sed -i "s/PORT/$port/g"
+# images kept in the project itself, written as paths relative to the file
+mkdir -p "$work/localproj/src/assets"
+cp "$root/tests/fixtures/images/coupon.png" "$work/localproj/src/assets/logo.png"
+cat > "$work/localproj/src/App.tsx" <<'TSX'
+import logo from "./assets/logo.png";
+import "./styles.css";
+
+export function App() {
+  return <Header logo={logo} />;
+}
+TSX
+cat > "$work/localproj/.nvim.lua" <<'LUA'
+require("image_preview").add_resolver({
+  name = "relative",
+  pattern = [=[["'](%.%.?/[^"']+%.%a+)["']]=],
+  resolve = function(rel, ctx)
+    local images = { png = true, jpg = true, jpeg = true, gif = true, webp = true, svg = true }
+    if not ctx.file or not images[rel:match("%.(%a+)$"):lower()] then
+      return nil
+    end
+    return vim.fn.simplify(vim.fs.dirname(ctx.file) .. "/" .. rel)
+  end,
+})
+LUA
 cat > "$work/init.lua" <<LUA
 vim.opt.runtimepath:prepend("$root")
 vim.o.termguicolors = true
@@ -105,6 +129,13 @@ keys 'gg/constants.ts\r' 1; keys '\r' 2; keys '\t' 3; keys ':echo ""\r' 1;      
 keys 'q' 1
 # from a file outside the current directory, with no directory given: its project
 keys ":cd $work/uuidproj\r:ImgTree\r" 5; keys ':echo ""\r' 1; shot tree-outside
+keys 'q' 1
+# A local image through a resolver. Then the file is replaced by another
+# picture: coming back to Neovim (FocusGained) must show the new one.
+keys ":cd $work/localproj\r:source .nvim.lua\r:edit src/App.tsx\r:ImgInline on\r" 5; keys ':echo ""\r' 1; shot local
+cp "$root/tests/fixtures/images/hero.png" "$work/localproj/src/assets/logo.png"
+keys ':doautocmd FocusGained\r' 4; keys ':echo ""\r' 1; shot local-changed
+keys ':ImgTree .\r' 4; keys ':echo ""\r' 1; shot local-tree
 keys 'q' 1
 # Animations. Two screenshots a moment apart: every animated image on screen
 # must differ between them, wherever the cursor is; with animation turned

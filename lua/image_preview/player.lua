@@ -104,7 +104,7 @@ end
 --- The name of one animation at one size.
 ---@param kind "thumb"|"preview"
 function M.key(image, kind, cols, rows)
-  return ("%s|%s|%dx%d"):format(image.orig.path, kind, cols, rows)
+  return ("%s|%s|%s|%dx%d"):format(image.orig.path, image.orig.stamp or "", kind, cols, rows)
 end
 
 local function tell(e)

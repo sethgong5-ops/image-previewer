@@ -112,6 +112,38 @@ H.describe("download and cache", function()
     H.eq(600, image.orig.width)
   end)
 
+  H.it("makes a new picture from a local file that has changed, and keeps none of a download's", function()
+    local dir = T.fresh()
+    local file = vim.fn.tempname() .. ".png"
+    local function put(name)
+      local f = assert(io.open(file, "wb"))
+      f:write(require("image_preview.util").read_file(T.images .. "/" .. name, 10 * 1024 * 1024))
+      f:close()
+    end
+    put("coupon.png")
+    local _, first = get(file, 240, 60)
+    H.eq(600, first.orig.width)
+    H.eq(file, first.orig.path, "read where it is")
+    H.eq(1, #vim.fn.glob(dir .. "/*", false, true), "only the small picture is kept, not a copy of the file")
+    -- asked again: the same small picture, nothing converted
+    local conversions = fetch._stats.conversions
+    local _, again = get(file, 240, 60)
+    H.eq(first.path, again.path)
+    H.eq(conversions, fetch._stats.conversions)
+    -- another picture under the same name
+    put("hero.png")
+    local _, second = get(file, 240, 60)
+    H.eq(1200, second.orig.width)
+    H.ok(second.path ~= first.path, "a new small picture")
+    H.ok(second.orig.stamp ~= first.orig.stamp)
+    H.eq(conversions + 1, fetch._stats.conversions)
+    -- a URL has no such mark: its name in the cache does not change
+    H.eq("", fetch.stamp(base .. "/hero.png"))
+    H.eq(vim.fn.sha256(base .. "/hero.png"), fetch.key(base .. "/hero.png"))
+    os.remove(file)
+    H.eq("", fetch.stamp(file))
+  end)
+
   H.it("clears the cache", function()
     local dir = T.fresh()
     get(base .. "/hero.png", 240, 60)

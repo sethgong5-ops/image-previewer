@@ -1296,7 +1296,8 @@ function M.open(dir, only)
       st.preview_soon.call()
     end,
   })
-  api.nvim_create_autocmd({ "WinScrolled", "VimResized" }, {
+  -- FocusGained: back from another program, which may have changed an image file
+  api.nvim_create_autocmd({ "WinScrolled", "VimResized", "FocusGained" }, {
     group = st.group,
     callback = function()
       if st.thumbs or st.has_optional then
