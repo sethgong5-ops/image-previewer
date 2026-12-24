@@ -225,6 +225,29 @@ local function note_block(text, rows)
   return out
 end
 
+--- What stands beside a picture: the size of the original, in pixels and in
+--- bytes, one under the other (in one row when there is only one).
+local function info_block(image, rows)
+  local o = image.orig
+  local texts = {}
+  if o.width and o.height then
+    texts[#texts + 1] = ("%d×%d"):format(o.width, o.height)
+  end
+  texts[#texts + 1] = util.human_size(o.bytes)
+  if #texts > rows then
+    texts = { table.concat(texts, " · ") }
+  end
+  local width = 0
+  for _, t in ipairs(texts) do
+    width = math.max(width, util.width(t))
+  end
+  local out = {}
+  for r = 1, rows do
+    out[r] = texts[r] and { util.pad(texts[r], width), "Comment" } or { string.rep(" ", width) }
+  end
+  return out
+end
+
 --- Step 3, without pictures (the terminal cannot draw them): one line that
 --- names the images.
 local function text_row(item, indent)
@@ -241,9 +264,9 @@ local function text_row(item, indent)
   return { { indent or { "" }, { table.concat(names, "  "), "Comment" } } }
 end
 
---- The blocks of one image, added to `blocks`: the picture, then a note when
---- it is an animation, then "+N" when it stands for a group. `pass` holds
---- what one render() shares between all lines.
+--- The blocks of one image, added to `blocks`: the picture, the size of the
+--- original, then a note when it is an animation, then "+N" when it stands
+--- for a group. `pass` holds what one render() shares between all lines.
 ---@return boolean|nil drawn  a picture, or the room for one, is among them
 local function add_blocks(pass, item, m, blocks)
   local st, opts = pass.st, pass.opts
@@ -272,6 +295,10 @@ local function add_blocks(pass, item, m, blocks)
   local b, drawn = block(m, entry, opts.rows, opts.max_cols, want, pass.held, anim_hl)
   if b then
     blocks[#blocks + 1] = b
+  end
+  if ready and b and opts.info ~= false and not m.group then
+    -- not for the images of a group: several of those stand in one row
+    blocks[#blocks + 1] = info_block(entry.image, opts.rows)
   end
   if moves and b then
     -- says that this one is an animation and how many frames it has;

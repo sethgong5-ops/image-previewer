@@ -76,6 +76,8 @@ M.defaults = {
     max_cols = 24,   -- widest a thumbnail may get, in cells
     margin = 20,     -- also load images this many lines outside the window
     max_lines = 20000, -- do not scan buffers longer than this
+    -- Beside a thumbnail: the size of the original, in pixels and in bytes.
+    info = true,
   },
 
   tree = {

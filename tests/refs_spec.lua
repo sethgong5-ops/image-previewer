@@ -437,6 +437,8 @@ H.describe("references: from the text of the project", function()
       return m and #m == 3 and text_of(m[1]):find("+2", 1, true) and vim.startswith(vim.trim(text_of(m[1])), P)
     end, "three thumbnails and a count under ICONS[name]")
     H.ok(not text_of(marks(buf)[15][1]):find("+", 1, true), "a group that fits has no count")
+    -- the images of a group stand close together, without their sizes
+    H.ok(not (text_of(marks(buf)[12][1]) .. text_of(marks(buf)[12][2])):find("KB", 1, true))
     inline.disable(buf)
   end)
 end)

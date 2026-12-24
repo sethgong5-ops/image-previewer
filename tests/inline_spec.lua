@@ -127,12 +127,57 @@ H.describe("inline thumbnails", function()
     })
     inline.enable(buf)
     H.wait(settled(buf), "images to load")
+    -- each image is followed by the size of its original
     local row = marks(buf)[1][1]
-    H.eq(3, #row)
+    H.eq(7, #row)
     H.eq(12, vim.fn.strdisplaywidth(row[1][1]))
     H.eq(" ", row[2][1])
-    H.eq(6, vim.fn.strdisplaywidth(row[3][1]), "avatar is square: 3 rows = 60px = 6 cells")
-    H.ok(row[1][2] ~= row[3][2], "each image has its own id")
+    H.eq(6, vim.fn.strdisplaywidth(row[5][1]), "avatar is square: 3 rows = 60px = 6 cells")
+    H.ok(row[1][2] ~= row[5][2], "each image has its own id")
+    -- without them, the images stand next to each other
+    require("image_preview").setup({ inline = { info = false } })
+    inline._render(buf)
+    row = marks(buf)[1][1]
+    H.eq(3, #row)
+    H.eq(" ", row[2][1])
+    H.eq(6, vim.fn.strdisplaywidth(row[3][1]))
+  end)
+
+  H.it("says beside a thumbnail how big the original is, in two rows", function()
+    T.fresh()
+    local base = T.serve()
+    local buf = open(vim.fn.tempname() .. ".ts")
+    api.nvim_buf_set_lines(buf, 0, -1, false, {
+      ("  const hero = \"%s/hero.png\";"):format(base),
+      ("const gone = \"%s/missing.png\";"):format(base),
+      ("const logo = \"%s/logo.svg\";"):format(base),
+    })
+    inline.enable(buf)
+    H.wait(settled(buf), "images to load")
+    local m = marks(buf)
+    -- indent, picture, space, note: pixels in the first row, bytes in the second
+    H.eq(4, #m[1][1])
+    H.eq({ "1200×630", "Comment" }, m[1][1][4])
+    H.eq({ "28 KB   ", "Comment" }, m[1][2][4])
+    H.eq({ "        " }, m[1][3][4], "the third row is as wide as the others")
+    -- an image that failed has nothing to say
+    H.eq(1, #m[2])
+    H.eq(1, #m[2][1])
+    -- an SVG says its size too
+    H.eq("320×96", vim.trim(m[3][1][3][1]))
+    H.eq("8 KB", vim.trim(m[3][2][3][1]))
+    -- the note is about the original, whatever size the thumbnail has
+    local e = loader.peek(base .. "/hero.png", "thumb")
+    H.ok(e.image.width < 1200)
+    -- one row only: both in it
+    require("image_preview").setup({ inline = { rows = 1 } })
+    inline._render(buf)
+    H.wait(settled(buf), "images at the new height")
+    H.wait(function()
+      local row = marks(buf)[1]
+      return row and #row == 1 and #row[1] == 4
+    end, "one row")
+    H.eq("1200×630 · 28 KB", marks(buf)[1][1][4][1])
   end)
 
   H.it("starts at the line's indent, wherever the constant is and whatever else is shown in the line", function()
