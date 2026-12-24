@@ -237,6 +237,31 @@ end
 
 local converting = {} ---@type table<string, fun(err: string|nil)[]>
 
+--- The call that draws an SVG as a PNG of w x h pixels at most. Vector
+--- graphics are drawn at the size they are shown, small icons included.
+---@return string[]
+local function rsvg_command(orig, w, h, to)
+  return { "rsvg-convert", "--keep-aspect-ratio", "-w", tostring(w), "-h", tostring(h), "-o", to, orig }
+end
+
+--- The ImageMagick call that makes a PNG of w x h pixels at most from the
+--- first frame of `orig`. A picture that is smaller already stays as it is.
+---@return string[]
+local function magick_command(magick, orig, format, w, h, to)
+  local cmd = { magick }
+  if format == "svg" then
+    vim.list_extend(cmd, { "-density", "300" })
+  end
+  vim.list_extend(cmd, {
+    "-background", "none",
+    -- an explicit coder: the file's content, not its name, decided the format
+    ("%s:%s[0]"):format(format, orig),
+    "-thumbnail", ("%dx%d>"):format(w, h),
+    "png:" .. to,
+  })
+  return cmd
+end
+
 ---@param url string
 ---@param orig string
 ---@param info table
@@ -274,23 +299,7 @@ local function ensure_variant(url, orig, info, w, h, cb)
   end
   ensure_dir()
   local tmp = ("%s.part%d.png"):format(out, uv.os_getpid())
-  local cmd
-  if rsvg then
-    -- vector graphics are drawn at the size they are shown, small icons included
-    cmd = { "rsvg-convert", "--keep-aspect-ratio", "-w", tostring(w), "-h", tostring(h), "-o", tmp, orig }
-  else
-    cmd = { magick }
-    if info.format == "svg" then
-      vim.list_extend(cmd, { "-density", "300" })
-    end
-    vim.list_extend(cmd, {
-      "-background", "none",
-      -- an explicit coder: the file's content, not its name, decided the format
-      ("%s:%s[0]"):format(info.format, orig),
-      "-thumbnail", ("%dx%d>"):format(w, h),
-      "png:" .. tmp,
-    })
-  end
+  local cmd = rsvg and rsvg_command(orig, w, h, tmp) or magick_command(magick, orig, info.format, w, h, tmp)
   M._stats.conversions = M._stats.conversions + 1
   run(cmd, function(code, stderr)
     if code ~= 0 or not exists(tmp) then

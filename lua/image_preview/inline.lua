@@ -120,46 +120,53 @@ local function block(match, entry, rows, max_cols, want, held, anim_hl)
   return out, not (entry and entry.status == "error")
 end
 
-local function render(buf)
-  local st = state[buf]
-  if not st or not api.nvim_buf_is_valid(buf) then
+-- ---------------------------------------------------------------------------
+-- Drawing. render() goes through four steps:
+--   1. rescan            find the images in the buffer's text, if it changed
+--   2. with_references   add what other sources know about this buffer
+--   3. picture_rows      for each line, the virtual lines to put under it
+--      (text_row when the terminal cannot draw pictures)
+--   4. one extmark per line holds those virtual lines
+-- ---------------------------------------------------------------------------
+
+--- Step 1. Find the images in the buffer's text. Nothing to do while neither
+--- the text nor the configuration has changed since the last time.
+local function rescan(buf, st)
+  local tick = api.nvim_buf_get_changedtick(buf)
+  if st.tick == tick and st.rev == config.revision then
     return
   end
-  local opts = config.options.inline
-
-  local tick = api.nvim_buf_get_changedtick(buf)
-  if st.tick ~= tick or st.rev ~= config.revision then
-    st.items = {}
-    st.urls = {}
-    if api.nvim_buf_line_count(buf) <= opts.max_lines then
-      local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
-      local name = api.nvim_buf_get_name(buf)
-      for _, item in ipairs(scan.scan_lines(lines, name ~= "" and name or nil)) do
-        item.indent = leading_width(lines[item.lnum])
-        st.items[#st.items + 1] = item
-        for _, m in ipairs(item.matches) do
-          st.urls[m.key] = true
-        end
+  st.items = {}
+  st.urls = {}
+  local max_lines = config.options.inline.max_lines
+  if api.nvim_buf_line_count(buf) <= max_lines then
+    local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
+    local name = api.nvim_buf_get_name(buf)
+    for _, item in ipairs(scan.scan_lines(lines, name ~= "" and name or nil)) do
+      item.indent = leading_width(lines[item.lnum])
+      st.items[#st.items + 1] = item
+      for _, m in ipairs(item.matches) do
+        st.urls[m.key] = true
       end
-    else
-      util.warn_once(("buffer has more than %d lines, not scanned"):format(opts.max_lines))
     end
-    st.tick = tick
-    st.rev = config.revision
+  else
+    util.warn_once(("buffer has more than %d lines, not scanned"):format(max_lines))
   end
+  st.tick = tick
+  st.rev = config.revision
+end
 
-  local draw = term.enabled()
-  local ranges = wanted_ranges(buf)
-
-  -- records from elsewhere (references), merged with the buffer's own
-  local items = st.items
+--- What the providers know about this buffer: records by line number.
+---@return table<integer, image_preview.Match[]>
+local function ask_providers(buf, ranges)
+  local function news()
+    if state[buf] then
+      state[buf].soon.call()
+    end
+  end
   local extra = {}
   for _, provider in ipairs(providers) do
-    local ok, res = pcall(provider, buf, ranges, function()
-      if state[buf] then
-        state[buf].soon.call()
-      end
-    end)
+    local ok, res = pcall(provider, buf, ranges, news)
     if ok and type(res) == "table" then
       for lnum, records in pairs(res) do
         extra[lnum] = extra[lnum] or {}
@@ -169,128 +176,184 @@ local function render(buf)
       util.warn_once(tostring(res))
     end
   end
-  if next(extra) then
-    items = {}
-    local by_line = {}
-    for _, item in ipairs(st.items) do
-      local copy = { lnum = item.lnum, indent = item.indent, matches = vim.list_extend({}, item.matches) }
-      items[#items + 1] = copy
-      by_line[item.lnum] = copy
+  return extra
+end
+
+--- Step 2. The buffer's own items together with the providers' records
+--- (references). The buffer's own list is copied, not changed: it stays
+--- until the text changes, while references come and go.
+local function with_references(buf, st, ranges)
+  local extra = ask_providers(buf, ranges)
+  if not next(extra) then
+    return st.items
+  end
+  local items = {}
+  local by_line = {}
+  for _, item in ipairs(st.items) do
+    local copy = { lnum = item.lnum, indent = item.indent, matches = vim.list_extend({}, item.matches) }
+    items[#items + 1] = copy
+    by_line[item.lnum] = copy
+  end
+  for lnum, records in pairs(extra) do
+    local item = by_line[lnum]
+    if not item then
+      local line = api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1] or ""
+      item = { lnum = lnum, indent = leading_width(line), matches = {} }
+      items[#items + 1] = item
     end
-    for lnum, records in pairs(extra) do
-      local item = by_line[lnum]
-      if not item then
-        local line = api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1] or ""
-        item = { lnum = lnum, indent = leading_width(line), matches = {} }
-        items[#items + 1] = item
+    for _, r in ipairs(records) do
+      local dup = false
+      for _, m in ipairs(item.matches) do
+        dup = dup or m.key == r.key
       end
-      for _, r in ipairs(records) do
-        local dup = false
-        for _, m in ipairs(item.matches) do
-          dup = dup or m.key == r.key
-        end
-        if not dup then
-          item.matches[#item.matches + 1] = r
-          st.urls[r.key] = true
-        end
+      if not dup then
+        item.matches[#item.matches + 1] = r
+        st.urls[r.key] = true
       end
     end
   end
+  return items
+end
 
-  api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+--- A short note beside an image, as a block: the text in the first row.
+local function note_block(text, rows)
+  local blank = { string.rep(" ", util.width(text)) }
+  local out = {}
+  for r = 1, rows do
+    out[r] = r == 1 and { text, "Comment" } or blank
+  end
+  return out
+end
+
+--- Step 3, without pictures (the terminal cannot draw them): one line that
+--- names the images.
+local function text_row(item, indent)
+  local names = {}
+  for _, m in ipairs(item.matches) do
+    -- without pictures we do not go and ask whether a uuid is an image
+    if not m.optional or loader.expected(m) then
+      names[#names + 1] = "▨ " .. m.label .. (m.more and (" +%d"):format(m.more) or "")
+    end
+  end
+  if #names == 0 then
+    return {}
+  end
+  return { { indent or { "" }, { table.concat(names, "  "), "Comment" } } }
+end
+
+--- The blocks of one image, added to `blocks`: the picture, then a note when
+--- it is an animation, then "+N" when it stands for a group. `pass` holds
+--- what one render() shares between all lines.
+---@return boolean|nil drawn  a picture, or the room for one, is among them
+local function add_blocks(pass, item, m, blocks)
+  local st, opts = pass.st, pass.opts
+  -- near a window: load it. Elsewhere: only use what happens to be there
+  local want = in_ranges(pass.ranges, item.lnum)
+  local entry = want and loader.get(m, "thumb") or loader.peek(m, "thumb")
+  local ready = entry ~= nil and entry.status == "ready"
+
+  pass.nth[m.key] = (pass.nth[m.key] or 0) + 1
+  if want and ready then
+    -- once for each place the image stands in, however often it is redrawn
+    local where = { buf = pass.buf, file = pass.file ~= "" and pass.file or nil, lnum = item.lnum }
+    loader.announce(st.fired, m.key .. "\n" .. pass.nth[m.key], entry.image, where)
+  end
+
+  -- Animations play while their line is in a window (the margin around it
+  -- does not count: what is not seen need not move).
+  local moves = ready and entry.image.anim or nil
+  local anim_hl, anim_status
+  if moves and want and in_ranges(pass.seen, item.lnum) and player.playable(entry.image) then
+    local cols, rows = loader.fit(entry.image, opts.max_cols, opts.rows)
+    pass.moving[player.key(entry.image, "thumb", cols, rows)] = true
+    anim_hl, anim_status = player.want(entry.image, "thumb", cols, rows, st.on_anim)
+  end
+
+  local b, drawn = block(m, entry, opts.rows, opts.max_cols, want, pass.held, anim_hl)
+  if b then
+    blocks[#blocks + 1] = b
+  end
+  if moves and b then
+    -- says that this one is an animation and how many frames it has;
+    -- the other sign when it cannot play (turned off, no room, frames
+    -- could not be made)
+    local stays = not player.playable(entry.image) or anim_status == "full" or anim_status == "failed"
+    blocks[#blocks + 1] = note_block(("%s %d"):format(stays and "⏸" or "▶", moves.frames), opts.rows)
+  end
+  if m.more then
+    -- a group of images of which only the first few are shown
+    blocks[#blocks + 1] = note_block(("+%d"):format(m.more), opts.rows)
+  end
+  return b and drawn
+end
+
+--- Step 3, with pictures: the blocks of all images of the line side by side,
+--- cut into rows.
+local function picture_rows(pass, item, indent)
+  local blocks = {}
+  local any_drawn = false
+  for _, m in ipairs(item.matches) do
+    any_drawn = add_blocks(pass, item, m, blocks) or any_drawn
+  end
+  -- a line whose images all failed only needs one row for the message,
+  -- and a line with nothing to show needs none
+  local rows = (#blocks == 0 and 0) or (any_drawn and pass.opts.rows or 1)
+  local virt_lines = {}
+  for r = 1, rows do
+    local chunks = {}
+    if indent then
+      chunks[1] = indent
+    end
+    for i, b in ipairs(blocks) do
+      if i > 1 then
+        chunks[#chunks + 1] = { " " }
+      end
+      chunks[#chunks + 1] = b[r]
+    end
+    virt_lines[r] = chunks
+  end
+  return virt_lines
+end
+
+local function render(buf)
+  local st = state[buf]
+  if not st or not api.nvim_buf_is_valid(buf) then
+    return
+  end
+
+  rescan(buf, st)
+  local ranges = wanted_ranges(buf)
+  local items = with_references(buf, st, ranges)
   table.sort(items, function(a, b)
     return a.lnum < b.lnum
   end)
-  local held, nth = {}, {}
-  st.held = held -- the images this buffer has on screen (see images.add_holder)
+
+  -- The old marks go before the window is asked for its lines once more
+  -- (`seen` below). The order matters: asking makes Neovim work out the
+  -- window's layout again, and where the window ends up after scrolling
+  -- depends on whether the marks were still there at that moment.
+  api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+
+  local pass = {
+    buf = buf,
+    st = st,
+    opts = config.options.inline,
+    file = api.nvim_buf_get_name(buf),
+    ranges = ranges, -- lines near a window: their images are loaded
+    seen = wanted_ranges(buf, 0), -- lines in a window: their animations play
+    held = {}, -- the images this buffer has on screen (see images.add_holder)
+    moving = {}, -- the animations this buffer has on screen (see player.add_holder)
+    nth = {}, -- how often each image has come up so far
+  }
+  st.held = pass.held
+  st.moving = pass.moving
   st.fired = st.fired or {}
-  -- Animations play while their line is in a window (the margin around it
-  -- does not count: what is not seen need not move).
-  local seen = wanted_ranges(buf, 0)
-  local moving = {}
-  st.moving = moving -- the animations this buffer has on screen (see player.add_holder)
-  local file = api.nvim_buf_get_name(buf)
+
+  local draw = term.enabled()
   for _, item in ipairs(items) do
-    local virt_lines = {}
     local indent = item.indent > 0 and { string.rep(" ", item.indent) } or nil
-    if not draw then
-      local names = {}
-      for _, m in ipairs(item.matches) do
-        -- without pictures we do not go and ask whether a uuid is an image
-        if not m.optional or loader.expected(m) then
-          names[#names + 1] = "▨ " .. m.label .. (m.more and (" +%d"):format(m.more) or "")
-        end
-      end
-      if #names > 0 then
-        virt_lines[1] = { indent or { "" }, { table.concat(names, "  "), "Comment" } }
-      end
-    else
-      local want = in_ranges(ranges, item.lnum)
-      local blocks = {}
-      local any_drawn = false
-      for _, m in ipairs(item.matches) do
-        local entry
-        if want then
-          entry = loader.get(m, "thumb")
-        else
-          entry = loader.peek(m, "thumb")
-        end
-        nth[m.key] = (nth[m.key] or 0) + 1
-        if want and entry and entry.status == "ready" then
-          -- once for each place the image stands in, however often it is redrawn
-          loader.announce(st.fired, m.key .. "\n" .. nth[m.key], entry.image, { buf = buf, file = file ~= "" and file or nil, lnum = item.lnum })
-        end
-        local moves = entry and entry.status == "ready" and entry.image.anim or nil
-        local anim_hl, anim_status
-        if moves and want and in_ranges(seen, item.lnum) and player.playable(entry.image) then
-          local cols, rows = loader.fit(entry.image, opts.max_cols, opts.rows)
-          moving[player.key(entry.image, "thumb", cols, rows)] = true
-          anim_hl, anim_status = player.want(entry.image, "thumb", cols, rows, st.on_anim)
-        end
-        local b, drawn = block(m, entry, opts.rows, opts.max_cols, want, held, anim_hl)
-        if b then
-          blocks[#blocks + 1] = b
-          any_drawn = any_drawn or drawn
-        end
-        if moves and b then
-          -- says that this one is an animation and how many frames it has;
-          -- the other sign when it cannot play (turned off, no room, frames
-          -- could not be made)
-          local stays = not player.playable(entry.image) or anim_status == "full" or anim_status == "failed"
-          local text = ("%s %d"):format(stays and "⏸" or "▶", moves.frames)
-          local mark = {}
-          for r = 1, opts.rows do
-            mark[r] = r == 1 and { text, "Comment" } or { string.rep(" ", util.width(text)) }
-          end
-          blocks[#blocks + 1] = mark
-        end
-        if m.more then
-          -- a group of images of which only the first few are shown
-          local text = ("+%d"):format(m.more)
-          local rest = {}
-          for r = 1, opts.rows do
-            rest[r] = r == 1 and { text, "Comment" } or { string.rep(" ", #text) }
-          end
-          blocks[#blocks + 1] = rest
-        end
-      end
-      -- a line whose images all failed only needs one row for the message,
-      -- and a line with nothing to show needs none
-      local rows = (#blocks == 0 and 0) or (any_drawn and opts.rows or 1)
-      for r = 1, rows do
-        local chunks = {}
-        if indent then
-          chunks[1] = indent
-        end
-        for i, b in ipairs(blocks) do
-          if i > 1 then
-            chunks[#chunks + 1] = { " " }
-          end
-          chunks[#chunks + 1] = b[r]
-        end
-        virt_lines[r] = chunks
-      end
-    end
+    local virt_lines = draw and picture_rows(pass, item, indent) or text_row(item, indent)
+    -- Step 4
     if #virt_lines > 0 then
       api.nvim_buf_set_extmark(buf, ns, item.lnum - 1, 0, { virt_lines = virt_lines })
     end

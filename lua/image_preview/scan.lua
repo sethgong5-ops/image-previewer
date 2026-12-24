@@ -1,7 +1,9 @@
--- Finds image references in text. Two layers:
+-- Finds image references in text. Three layers:
 --   1. user resolvers (project specific, e.g. getImg("uuid")), tried first
 --   2. the built-in rule: a full http(s) URL that ends in an image extension
--- Everything after this module only ever sees a URL.
+--   3. uuid literals, when the project said where its images live (uuid.urls)
+-- Everything after this module only ever sees a URL (or the path of a local
+-- file, which a resolver may return instead).
 local config = require("image_preview.config")
 local util = require("image_preview.util")
 
@@ -141,21 +143,39 @@ local function overlaps(found, s, e)
   return false
 end
 
---- Scan one line.
----@param line string
----@param lnum integer
----@param file string|nil
----@return image_preview.Match[]
-function M.scan_line(line, lnum, file)
-  local found = {}
-  if #line > MAX_LINE then
-    return found
+--- Ask a resolver what a match stands for.
+---@return string|nil url  the first one, when the resolver gave several
+---@return string[]|nil candidates  all of them, when it gave a list to try in order
+local function ask(r, capture, ctx)
+  local ok, res = pcall(r.resolve, capture, ctx)
+  if not ok then
+    util.warn_once(("resolver %q failed: %s"):format(tostring(r.name), tostring(res)))
+    return nil
   end
+  local candidates
+  if type(res) == "table" then
+    candidates = {}
+    for _, u in ipairs(res) do
+      if type(u) == "string" and u ~= "" then
+        candidates[#candidates + 1] = u
+      end
+    end
+    res = candidates[1]
+  end
+  if type(res) == "string" and res ~= "" then
+    return res, candidates
+  end
+  return nil
+end
 
+--- Layer 1: what the project's resolvers find in the line. Every place a
+--- resolver's pattern matches is handed to its resolve().
+local function find_resolved(found, line, lnum, file)
   for _, r in ipairs(config.options.resolvers) do
     for _, pat in ipairs(resolver_patterns(r)) do
       local init = 1
       while init <= #line do
+        -- string.find gives: start, end, then the captures
         local res = { pcall(string.find, line, pat, init) }
         if not res[1] then
           util.warn_once(("resolver %q has a bad pattern: %s"):format(tostring(r.name), tostring(res[2])))
@@ -177,21 +197,8 @@ function M.scan_line(line, lnum, file)
           end
           local capture = captures[1] or line:sub(s, e)
           if not overlaps(found, s - 1, e) then
-            local ok, url = pcall(r.resolve, capture, { file = file, line = line, lnum = lnum, captures = captures })
-            -- a resolver may also return a list of URLs to try in order
-            local candidates
-            if ok and type(url) == "table" then
-              candidates = {}
-              for _, u in ipairs(url) do
-                if type(u) == "string" and u ~= "" then
-                  candidates[#candidates + 1] = u
-                end
-              end
-              url = candidates[1]
-            end
-            if not ok then
-              util.warn_once(("resolver %q failed: %s"):format(tostring(r.name), tostring(url)))
-            elseif type(url) == "string" and url ~= "" then
+            local url, candidates = ask(r, capture, { file = file, line = line, lnum = lnum, captures = captures })
+            if url then
               found[#found + 1] = {
                 lnum = lnum,
                 col = s - 1,
@@ -208,53 +215,79 @@ function M.scan_line(line, lnum, file)
       end
     end
   end
+end
 
-  if line:find("http", 1, true) then
-    local exts = ext_set()
-    local init = 1
-    while true do
-      local s, e = line:find(URL_PATTERN, init)
-      if not s then
-        break
-      end
-      local url = trim_url(line:sub(s, e))
-      local ue = s + #url - 1
-      if #url > 10 and is_image_url(url, exts) and not overlaps(found, s - 1, ue) then
-        found[#found + 1] = { lnum = lnum, col = s - 1, end_col = ue, text = url, url = url, resolver = "url" }
-      end
-      init = e + 1
+--- Layer 2, built in: a full http(s) URL that ends in an image extension.
+local function find_urls(found, line, lnum)
+  if not line:find("http", 1, true) then
+    return
+  end
+  local exts = ext_set()
+  local init = 1
+  while true do
+    local s, e = line:find(URL_PATTERN, init)
+    if not s then
+      break
     end
+    local url = trim_url(line:sub(s, e))
+    local ue = s + #url - 1
+    if #url > 10 and is_image_url(url, exts) and not overlaps(found, s - 1, ue) then
+      found[#found + 1] = { lnum = lnum, col = s - 1, end_col = ue, text = url, url = url, resolver = "url" }
+    end
+    init = e + 1
+  end
+end
+
+--- Layer 3, built in: uuid literals, when the project configured where its
+--- images live (uuid.urls). Whether a uuid really is an image is only known
+--- once a server was asked, hence `optional`.
+local function find_uuids(found, line, lnum)
+  if #((config.options.uuid or {}).urls or {}) == 0 or not line:find("%x%-%x") then
+    return
+  end
+  local init = 1
+  while true do
+    local s, e = line:find(UUID_PATTERN, init)
+    if not s then
+      break
+    end
+    local before, after = line:sub(s - 1, s - 1), line:sub(e + 1, e + 1)
+    -- a whole token, not the middle of a longer id
+    if not before:match("[%w%-]") and not after:match("[%w%-]") and not overlaps(found, s - 1, e) then
+      local id = line:sub(s, e)
+      local candidates = M.uuid_urls(id)
+      if #candidates > 0 then
+        found[#found + 1] = {
+          lnum = lnum,
+          col = s - 1,
+          end_col = e,
+          text = id,
+          url = candidates[1],
+          candidates = candidates,
+          optional = true,
+          resolver = "uuid",
+        }
+      end
+    end
+    init = e + 1
+  end
+end
+
+--- Scan one line. The three layers run in this order, and a later one leaves
+--- alone what an earlier one has already claimed.
+---@param line string
+---@param lnum integer
+---@param file string|nil
+---@return image_preview.Match[]
+function M.scan_line(line, lnum, file)
+  local found = {}
+  if #line > MAX_LINE then
+    return found
   end
 
-  -- uuid literals, when the project configured where its images live
-  if #((config.options.uuid or {}).urls or {}) > 0 and line:find("%x%-%x") then
-    local init = 1
-    while true do
-      local s, e = line:find(UUID_PATTERN, init)
-      if not s then
-        break
-      end
-      local before, after = line:sub(s - 1, s - 1), line:sub(e + 1, e + 1)
-      -- a whole token, not the middle of a longer id
-      if not before:match("[%w%-]") and not after:match("[%w%-]") and not overlaps(found, s - 1, e) then
-        local id = line:sub(s, e)
-        local candidates = M.uuid_urls(id)
-        if #candidates > 0 then
-          found[#found + 1] = {
-            lnum = lnum,
-            col = s - 1,
-            end_col = e,
-            text = id,
-            url = candidates[1],
-            candidates = candidates,
-            optional = true,
-            resolver = "uuid",
-          }
-        end
-      end
-      init = e + 1
-    end
-  end
+  find_resolved(found, line, lnum, file)
+  find_urls(found, line, lnum)
+  find_uuids(found, line, lnum)
 
   table.sort(found, function(a, b)
     return a.col < b.col

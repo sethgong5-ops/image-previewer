@@ -61,26 +61,28 @@ function M.transmit_file(id, path, cols, rows)
   }
 end
 
---- Send a PNG's bytes, in chunks.
+--- Data travels as base64 text in pieces of 4096 characters. Each piece
+--- says whether more follow (m=1) or it is the last (m=0). `first` is the
+--- control data of the first piece, `rest` that of the others.
 ---@return string[] escape sequences
-function M.transmit_data(id, bytes, cols, rows)
+local function in_chunks(first, rest, bytes)
   local b64 = util.base64(bytes)
   local out = {}
-  local n = #b64
   local pos = 1
-  local first = true
   repeat
     local chunk = b64:sub(pos, pos + CHUNK - 1)
     pos = pos + CHUNK
-    local more = pos <= n and 1 or 0
-    if first then
-      out[#out + 1] = apc(("a=T,U=1,q=2,f=100,t=d,i=%d,c=%d,r=%d,m=%d"):format(id, cols, rows, more), chunk)
-      first = false
-    else
-      out[#out + 1] = apc(("m=%d"):format(more), chunk)
-    end
-  until pos > n
+    local more = pos <= #b64 and 1 or 0
+    local control = #out == 0 and first or rest
+    out[#out + 1] = apc(("%sm=%d"):format(control, more), chunk)
+  until pos > #b64
   return out
+end
+
+--- Send a PNG's bytes.
+---@return string[] escape sequences
+function M.transmit_data(id, bytes, cols, rows)
+  return in_chunks(("a=T,U=1,q=2,f=100,t=d,i=%d,c=%d,r=%d,"):format(id, cols, rows), "", bytes)
 end
 
 -- Animation: further frames are added to an image that is already there,
@@ -96,25 +98,9 @@ function M.frame_file(id, path, gap)
   return { apc(("a=f,q=2,f=100,t=f,i=%d,z=%d"):format(id, gap), util.base64(path)) }
 end
 
---- Add a frame from a PNG's bytes, in chunks.
+--- Add a frame from a PNG's bytes.
 function M.frame_data(id, bytes, gap)
-  local b64 = util.base64(bytes)
-  local out = {}
-  local n = #b64
-  local pos = 1
-  local first = true
-  repeat
-    local chunk = b64:sub(pos, pos + CHUNK - 1)
-    pos = pos + CHUNK
-    local more = pos <= n and 1 or 0
-    if first then
-      out[#out + 1] = apc(("a=f,q=2,f=100,t=d,i=%d,z=%d,m=%d"):format(id, gap, more), chunk)
-      first = false
-    else
-      out[#out + 1] = apc(("a=f,m=%d"):format(more), chunk)
-    end
-  until pos > n
-  return out
+  return in_chunks(("a=f,q=2,f=100,t=d,i=%d,z=%d,"):format(id, gap), "a=f,", bytes)
 end
 
 --- Play the frames of an image over and over. The picture an image was
