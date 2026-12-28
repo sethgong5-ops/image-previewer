@@ -363,6 +363,8 @@ function M.provide(buf, ranges, notify)
               key = m.key,
               optional = m.optional,
               resolver = m.resolver,
+              rows = m.rows, -- the size its resolver gave it, if any
+              max_cols = m.max_cols,
               def = { file = m.file, lnum = m.lnum, col = m.col },
               group = #found > 1 and #found or nil,
               more = (i == shown and #found > shown) and (#found - shown) or nil,

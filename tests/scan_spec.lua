@@ -163,6 +163,82 @@ H.describe("scan: resolvers", function()
     scan.remove_resolver("bad")
   end)
 
+  H.it("gives a record for each of several images, and the size a resolver asks for", function()
+    config.reset()
+    scan.add_resolver({
+      name = "preview",
+      pattern = "@preview%s+(%w+)",
+      resolve = function(name)
+        return {
+          images = {
+            "/shots/" .. name .. "/default.png",
+            { "https://a.io/" .. name .. ".png", "https://b.io/" .. name .. ".png" },
+          },
+          rows = 10,
+          max_cols = 60,
+        }
+      end,
+    })
+    local line = [[const logo = "https://e.io/logo.png"; // @preview Button]]
+    local ms = scan.scan_line(line, 3)
+    H.eq({ "https://e.io/logo.png", "/shots/Button/default.png", "https://a.io/Button.png" }, {
+      ms[1].url,
+      ms[2].url,
+      ms[3].url,
+    })
+    -- the image written in the line is as it always was
+    H.eq({ nil, nil, nil }, { ms[1].rows, ms[1].max_cols, ms[1].part })
+    -- the two of the resolver: the same place in the text, one after the other
+    H.eq({ 1, 2 }, { ms[2].part, ms[3].part })
+    H.eq({ ms[2].col, ms[2].end_col, ms[2].text }, { ms[3].col, ms[3].end_col, ms[3].text })
+    H.eq("@preview Button", ms[2].text)
+    H.eq({ 10, 60, 10, 60 }, { ms[2].rows, ms[2].max_cols, ms[3].rows, ms[3].max_cols })
+    -- each is given like a single image: a path or URL, or a list to try in order
+    H.eq({ "/shots/Button/default.png" }, ms[2].candidates)
+    H.eq({ "https://a.io/Button.png", "https://b.io/Button.png" }, ms[3].candidates)
+    H.ok(ms[2].key ~= ms[3].key)
+    -- their file names tell them apart
+    H.eq({ "logo", "default.png", "Button.png" }, { ms[1].label, ms[2].label, ms[3].label })
+    scan.remove_resolver("preview")
+  end)
+
+  H.it("keeps a plain list as one image, and takes a size with it", function()
+    config.reset()
+    local answer
+    scan.add_resolver({
+      name = "any",
+      pattern = "img%((%w+)%)",
+      resolve = function()
+        return answer
+      end,
+    })
+    local function one()
+      return scan.scan_line("x = img(a)", 1)
+    end
+    answer = { "https://a.io/x.png", "https://b.io/x.png" }
+    H.eq(1, #one())
+    H.eq({ answer, nil, nil }, { one()[1].candidates, one()[1].rows, one()[1].part })
+    -- a size for one image
+    answer = { "https://a.io/x.png", "https://b.io/x.png", rows = 8 }
+    H.eq({ 1, 8, nil, 2 }, { #one(), one()[1].rows, one()[1].max_cols, #one()[1].candidates })
+    answer = { images = { "/abs/x.png" }, max_cols = 50.9 }
+    H.eq({ 1, nil, 50, nil }, { #one(), one()[1].rows, one()[1].max_cols, one()[1].part })
+    H.eq("x", one()[1].label, "a single image is named as ever")
+    -- nothing to show
+    answer = { images = {} }
+    H.eq(0, #one())
+    answer = { images = "nope" }
+    H.eq(0, #one())
+    answer = { images = { "", 7, "/abs/y.png" } }
+    H.eq({ "/abs/y.png" }, { one()[1].url })
+    -- sizes that make no sense are left out, very large ones are cut
+    answer = { images = { "/abs/x.png" }, rows = 0, max_cols = "wide" }
+    H.eq({ nil, nil }, { one()[1].rows, one()[1].max_cols })
+    answer = { images = { "/abs/x.png" }, rows = 5000, max_cols = 5000 }
+    H.eq({ 100, 297 }, { one()[1].rows, one()[1].max_cols })
+    scan.remove_resolver("any")
+  end)
+
   H.it("keeps resolvers added before setup() is called", function()
     scan.add_resolver({
       name = "early",

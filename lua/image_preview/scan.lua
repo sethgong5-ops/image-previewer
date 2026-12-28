@@ -23,8 +23,13 @@ local M = {}
 ---@field candidates string[]  URLs to try in order; usually just { url }
 ---@field key string       identity of the image: the candidates joined
 ---@field optional boolean true for a uuid: it may not be an image at all, and then nothing is shown
+---@field rows integer|nil      how many screen lines high the inline thumbnail may be; nil: inline.rows
+---@field max_cols integer|nil  how many cells wide it may be; nil: inline.max_cols
+---@field part integer|nil      when one match stands for several images: which of them this is
 
 local MAX_LINE = 4000
+-- the most a resolver may ask for as the size of its images, in cells
+local MAX_ROWS, MAX_COLS = 100, 297
 
 local function ext_set()
   local set = {}
@@ -81,6 +86,16 @@ local GENERIC = {
   ["background-image"] = true,
 }
 
+--- The file name a URL or a path ends in, or nil.
+local function file_name(url)
+  local path = url:gsub("[?#].*$", "")
+  local base = path:match("([^/]+)/*$")
+  if base and base ~= "" and not base:match("^https?:$") then
+    return base
+  end
+  return nil
+end
+
 --- A short name for an image: the constant or key it is assigned to, else the
 --- file name in the URL.
 ---@param line string
@@ -100,12 +115,7 @@ function M.label(line, col, url, text, fallback)
   if fallback then
     return fallback
   end
-  local path = url:gsub("[?#].*$", "")
-  local base = path:match("([^/]+)/*$")
-  if base and base ~= "" and not base:match("^https?:$") then
-    return base
-  end
-  return text
+  return file_name(url) or text
 end
 
 local function resolver_patterns(r)
@@ -143,29 +153,66 @@ local function overlaps(found, s, e)
   return false
 end
 
---- Ask a resolver what a match stands for.
----@return string|nil url  the first one, when the resolver gave several
----@return string[]|nil candidates  all of them, when it gave a list to try in order
-local function ask(r, capture, ctx)
-  local ok, res = pcall(r.resolve, capture, ctx)
-  if not ok then
-    util.warn_once(("resolver %q failed: %s"):format(tostring(r.name), tostring(res)))
-    return nil
-  end
+--- One image as a resolver names it: a URL (or the path of a local file), or
+--- a list of URLs of which the first that has the image is used.
+---@return { url: string, candidates: string[]|nil }|nil
+local function one_image(v)
   local candidates
-  if type(res) == "table" then
+  if type(v) == "table" then
     candidates = {}
-    for _, u in ipairs(res) do
+    for _, u in ipairs(v) do
       if type(u) == "string" and u ~= "" then
         candidates[#candidates + 1] = u
       end
     end
-    res = candidates[1]
+    v = candidates[1]
   end
-  if type(res) == "string" and res ~= "" then
-    return res, candidates
+  if type(v) == "string" and v ~= "" then
+    return { url = v, candidates = candidates }
   end
   return nil
+end
+
+--- A size in cells that a resolver asked for, or nil when it asked for none.
+local function cells(r, name, value, most)
+  if value == nil then
+    return nil
+  end
+  if type(value) ~= "number" or value < 1 then
+    util.warn_once(("resolver %q: %s must be a number of 1 or more, ignored"):format(tostring(r.name), name))
+    return nil
+  end
+  return math.min(math.floor(value), most)
+end
+
+--- Ask a resolver what a match stands for. It may answer with
+---   "url"                       one image
+---   { "url1", "url2" }          one image: the first of these that has it
+---   { images = { ..., ... } }   several images, shown side by side; each of
+---                               them is given in one of the two ways above
+--- and, in either table, with `rows` and `max_cols`: how big its images are
+--- shown inline, in cells, instead of inline.rows and inline.max_cols.
+---@return { url: string, candidates: string[]|nil }[] images  none: not an image
+---@return integer|nil rows
+---@return integer|nil max_cols
+local function ask(r, capture, ctx)
+  local ok, res = pcall(r.resolve, capture, ctx)
+  if not ok then
+    util.warn_once(("resolver %q failed: %s"):format(tostring(r.name), tostring(res)))
+    return {}
+  end
+  if type(res) ~= "table" then
+    return { one_image(res) }
+  end
+  local images = {}
+  if res.images == nil then
+    images[1] = one_image(res)
+  elseif type(res.images) == "table" then
+    for _, v in ipairs(res.images) do
+      images[#images + 1] = one_image(v)
+    end
+  end
+  return images, cells(r, "rows", res.rows, MAX_ROWS), cells(r, "max_cols", res.max_cols, MAX_COLS)
 end
 
 --- Layer 1: what the project's resolvers find in the line. Every place a
@@ -197,16 +244,21 @@ local function find_resolved(found, line, lnum, file)
           end
           local capture = captures[1] or line:sub(s, e)
           if not overlaps(found, s - 1, e) then
-            local url, candidates = ask(r, capture, { file = file, line = line, lnum = lnum, captures = captures })
-            if url then
+            local ctx = { file = file, line = line, lnum = lnum, captures = captures }
+            local images, rows, max_cols = ask(r, capture, ctx)
+            -- one record for each image: the views show as many as they get
+            for i, image in ipairs(images) do
               found[#found + 1] = {
                 lnum = lnum,
                 col = s - 1,
                 end_col = e,
                 text = line:sub(s, e),
-                url = url,
-                candidates = candidates,
+                url = image.url,
+                candidates = image.candidates,
                 resolver = r.name or "resolver",
+                rows = rows,
+                max_cols = max_cols,
+                part = #images > 1 and i or nil,
               }
             end
           end
@@ -289,15 +341,24 @@ function M.scan_line(line, lnum, file)
   find_urls(found, line, lnum)
   find_uuids(found, line, lnum)
 
+  -- from left to right; the images of one match in the order they were given
   table.sort(found, function(a, b)
-    return a.col < b.col
+    if a.col ~= b.col then
+      return a.col < b.col
+    end
+    return (a.part or 0) < (b.part or 0)
   end)
   for _, m in ipairs(found) do
     m.kind = "definition"
     m.candidates = m.candidates or { m.url }
     m.key = table.concat(m.candidates, "\n")
     m.optional = m.optional == true
-    m.label = M.label(line, m.col, m.url, m.text, m.resolver == "uuid" and m.text:sub(1, 8) or nil)
+    if m.part then
+      -- the images of one match share everything but their file: that tells them apart
+      m.label = file_name(m.url) or m.text
+    else
+      m.label = M.label(line, m.col, m.url, m.text, m.resolver == "uuid" and m.text:sub(1, 8) or nil)
+    end
   end
   return found
 end

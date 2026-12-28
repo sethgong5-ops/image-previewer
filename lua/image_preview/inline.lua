@@ -270,9 +270,13 @@ end
 ---@return boolean|nil drawn  a picture, or the room for one, is among them
 local function add_blocks(pass, item, m, blocks)
   local st, opts = pass.st, pass.opts
+  -- How big this image may get: what its resolver said, else the usual
+  -- size. Only an image with a size of its own is loaded for that size.
+  local rows, max_cols = m.rows or opts.rows, m.max_cols or opts.max_cols
+  local size = (m.rows or m.max_cols) and { cols = max_cols, rows = rows } or nil
   -- near a window: load it. Elsewhere: only use what happens to be there
   local want = in_ranges(pass.ranges, item.lnum)
-  local entry = want and loader.get(m, "thumb") or loader.peek(m, "thumb")
+  local entry = want and loader.get(m, "thumb", size) or loader.peek(m, "thumb", size)
   local ready = entry ~= nil and entry.status == "ready"
 
   pass.nth[m.key] = (pass.nth[m.key] or 0) + 1
@@ -287,29 +291,29 @@ local function add_blocks(pass, item, m, blocks)
   local moves = ready and entry.image.anim or nil
   local anim_hl, anim_status
   if moves and want and in_ranges(pass.seen, item.lnum) and player.playable(entry.image) then
-    local cols, rows = loader.fit(entry.image, opts.max_cols, opts.rows)
-    pass.moving[player.key(entry.image, "thumb", cols, rows)] = true
-    anim_hl, anim_status = player.want(entry.image, "thumb", cols, rows, st.on_anim)
+    local c, r = loader.fit(entry.image, max_cols, rows)
+    pass.moving[player.key(entry.image, "thumb", c, r)] = true
+    anim_hl, anim_status = player.want(entry.image, "thumb", c, r, st.on_anim)
   end
 
-  local b, drawn = block(m, entry, opts.rows, opts.max_cols, want, pass.held, anim_hl)
+  local b, drawn = block(m, entry, rows, max_cols, want, pass.held, anim_hl)
   if b then
     blocks[#blocks + 1] = b
   end
   if ready and b and opts.info ~= false and not m.group then
     -- not for the images of a group: several of those stand in one row
-    blocks[#blocks + 1] = info_block(entry.image, opts.rows)
+    blocks[#blocks + 1] = info_block(entry.image, rows)
   end
   if moves and b then
     -- says that this one is an animation and how many frames it has;
     -- the other sign when it cannot play (turned off, no room, frames
     -- could not be made)
     local stays = not player.playable(entry.image) or anim_status == "full" or anim_status == "failed"
-    blocks[#blocks + 1] = note_block(("%s %d"):format(stays and "⏸" or "▶", moves.frames), opts.rows)
+    blocks[#blocks + 1] = note_block(("%s %d"):format(stays and "⏸" or "▶", moves.frames), rows)
   end
   if m.more then
     -- a group of images of which only the first few are shown
-    blocks[#blocks + 1] = note_block(("+%d"):format(m.more), opts.rows)
+    blocks[#blocks + 1] = note_block(("+%d"):format(m.more), rows)
   end
   return b and drawn
 end
@@ -322,9 +326,13 @@ local function picture_rows(pass, item, indent)
   for _, m in ipairs(item.matches) do
     any_drawn = add_blocks(pass, item, m, blocks) or any_drawn
   end
-  -- a line whose images all failed only needs one row for the message,
-  -- and a line with nothing to show needs none
-  local rows = (#blocks == 0 and 0) or (any_drawn and pass.opts.rows or 1)
+  -- The tallest block decides how many rows the line gets: images may come
+  -- in different sizes. A line whose images all failed only needs one row
+  -- for the message, and a line with nothing to show needs none.
+  local rows = 0
+  for _, b in ipairs(blocks) do
+    rows = math.max(rows, any_drawn and #b or 1)
+  end
   local virt_lines = {}
   for r = 1, rows do
     local chunks = {}
@@ -335,7 +343,8 @@ local function picture_rows(pass, item, indent)
       if i > 1 then
         chunks[#chunks + 1] = { " " }
       end
-      chunks[#chunks + 1] = b[r]
+      -- below a block that is shorter than the line: room as wide as it is
+      chunks[#chunks + 1] = b[r] or { string.rep(" ", util.width(b[1][1])) }
     end
     virt_lines[r] = chunks
   end

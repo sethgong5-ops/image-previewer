@@ -67,6 +67,38 @@ require("image_preview").add_resolver({
   end,
 })
 LUA
+# a resolver that gives several images for one place, at a size of its own:
+# screenshots of a component's variants
+mkdir -p "$work/compproj/src/__previews__/Button" "$work/compproj/src/__previews__/Card"
+cp "$root/tests/fixtures/images/coupon.png" "$work/compproj/src/__previews__/Button/default.png"
+cp "$root/tests/fixtures/images/hero.png" "$work/compproj/src/__previews__/Button/disabled.png"
+cp "$root/tests/fixtures/images/wide.png" "$work/compproj/src/__previews__/Card/default.png"
+cat > "$work/compproj/src/Button.tsx" <<TSX
+/** @preview Button */
+export function Button(props: Props) {
+  return <button disabled={props.disabled}>{props.label}</button>;
+}
+
+/** @preview Card */
+export function Card(props: Props) {
+  return <section className="card">{props.children}</section>;
+}
+
+const avatar = "http://127.0.0.1:$port/avatar.jpg"; // @preview Card
+TSX
+cat > "$work/compproj/.nvim.lua" <<'LUA'
+require("image_preview").add_resolver({
+  name = "preview",
+  pattern = "@preview%s+(%w+)",
+  resolve = function(name, ctx)
+    local dir = vim.fs.dirname(ctx.file) .. "/__previews__/" .. name
+    if name == "Card" then
+      return { dir .. "/default.png", rows = 5, max_cols = 60 }
+    end
+    return { images = { dir .. "/default.png", dir .. "/disabled.png" }, rows = 8, max_cols = 40 }
+  end,
+})
+LUA
 cat > "$work/init.lua" <<LUA
 vim.opt.runtimepath:prepend("$root")
 vim.o.termguicolors = true
@@ -136,6 +168,11 @@ keys ":cd $work/localproj\r:source .nvim.lua\r:edit src/App.tsx\r:ImgInline on\r
 cp "$root/tests/fixtures/images/hero.png" "$work/localproj/src/assets/logo.png"
 keys ':doautocmd FocusGained\r' 4; keys ':echo ""\r' 1; shot local-changed
 keys ':ImgTree .\r' 4; keys ':echo ""\r' 1; shot local-tree
+keys 'q' 1
+# Several images from one match, larger than usual; then the same file in the tree.
+keys ":cd $work/compproj\r:source .nvim.lua\r:edit src/Button.tsx\r:ImgInline on\r" 5; keys ':echo ""\r' 1; shot comp
+keys ':ImgTree .\r' 4; keys ':echo ""\r' 1; shot comp-tree
+keys 'k' 2; shot comp-tree-grid
 keys 'q' 1
 # Animations. Two screenshots a moment apart: every animated image on screen
 # must differ between them, wherever the cursor is; with animation turned

@@ -216,6 +216,70 @@ H.describe("inline thumbnails", function()
     vim.wo.wrap = true
   end)
 
+  H.it("shows every image a resolver gives for one place, at the size it asks for", function()
+    T.fresh()
+    local base = T.serve()
+    require("image_preview").add_resolver({
+      name = "preview",
+      pattern = "@preview%s+(%w+)",
+      resolve = function(name)
+        if name == "Gone" then
+          return { images = { base .. "/missing.png" }, rows = 6 }
+        end
+        return { images = { base .. "/hero.png", base .. "/coupon.png" }, rows = 6, max_cols = 40 }
+      end,
+    })
+    local buf = open(vim.fn.tempname() .. ".tsx")
+    api.nvim_buf_set_lines(buf, 0, -1, false, {
+      "// @preview Button",
+      ("const small = \"%s/hero.png\";"):format(base),
+      ("const pic = \"%s/avatar.jpg\"; // @preview Button"):format(base),
+      "// @preview Gone",
+    })
+    inline.enable(buf)
+    -- room for the size that was asked for, before anything has arrived
+    local m = marks(buf)
+    H.eq({ 6, 3, 6, 6 }, { #m[1], #m[2], #m[3], #m[4] })
+    H.wait(settled(buf), "images to load")
+    m = marks(buf)
+
+    -- line 1: two pictures, each followed by its note
+    local row = m[1][1]
+    H.eq(7, #row)
+    H.eq(6, #m[1])
+    -- 6 rows are 120px: hero (1200x630) is 229px wide then, coupon (600x240) 300px
+    H.eq(23, vim.fn.strdisplaywidth(row[1][1]), "hero")
+    H.eq(30, vim.fn.strdisplaywidth(row[5][1]), "coupon")
+    H.ok(vim.startswith(m[1][6][1][1], P), "all six rows hold the picture")
+    H.eq("1200×630", vim.trim(row[3][1]))
+
+    -- line 2: the same image written as a URL keeps the usual size
+    H.eq(3, #m[2])
+    H.eq(12, vim.fn.strdisplaywidth(m[2][1][1][1]))
+    -- and they are two PNGs: the large one is made for its size, not blown up
+    local usual = loader.peek(base .. "/hero.png", "thumb").image
+    local large = loader.peek(base .. "/hero.png", "thumb", { cols = 40, rows = 6 }).image
+    H.ok(usual.path ~= large.path)
+    H.ok(usual.height <= 64 and large.height > 100, ("%d and %d pixels high"):format(usual.height, large.height))
+    H.ok(row[1][2] ~= m[2][1][1][2], "and two images in the terminal")
+
+    -- line 3: images of different heights; the tallest decides, the short one has room below it
+    H.eq(6, #m[3])
+    H.eq(6, vim.fn.strdisplaywidth(m[3][1][1][1]), "avatar at the usual size")
+    H.ok(vim.startswith(m[3][3][1][1], P))
+    H.eq({ string.rep(" ", 6) }, m[3][4][1], "below the avatar")
+    H.eq({ string.rep(" ", 6) }, m[3][6][1])
+    H.eq(23, vim.fn.strdisplaywidth(m[3][6][5][1]), "the hero's last row, in line with the others")
+    for r = 2, 6 do
+      H.eq(vim.fn.strdisplaywidth(text_of(m[3][1])), vim.fn.strdisplaywidth(text_of(m[3][r])), "row " .. r .. " is as wide as the first")
+    end
+
+    -- line 4: what failed needs one row, whatever size was asked for
+    H.eq(1, #m[4])
+    H.match("HTTP 404", text_of(m[4][1]))
+    require("image_preview").remove_resolver("preview")
+  end)
+
   H.it("only loads images near the window", function()
     T.fresh()
     local base = T.serve()

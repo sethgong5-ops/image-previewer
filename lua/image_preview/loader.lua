@@ -21,14 +21,19 @@ local entries = {} ---@type table<string, image_preview.Entry>
 local listeners = {} ---@type table<integer, fun(key: string, kind: string)>
 local listener_id = 0
 
---- Pixel box an image of this kind is converted to.
+--- Pixel box an image of this kind is converted to. Thumbnails share one
+--- box, whatever view shows them. `size` asks for room of its own, in cells
+--- (a resolver's rows and max_cols): where that is more than the shared box
+--- holds, the box grows, so that a thumbnail shown large is not a small one
+--- blown up.
 ---@param kind "thumb"|"preview"
----@return integer, integer
-function M.px_box(kind)
+---@param size { cols: integer|nil, rows: integer|nil }|nil
+---@return integer width, integer height, boolean own  own: not the shared box
+function M.px_box(kind, size)
   local cw, ch = term.cell_size()
   if kind == "preview" then
     local max = config.options.preview_max_px
-    return max[1], max[2]
+    return max[1], max[2], false
   end
   local o = config.options
   local cols = math.max(o.inline.max_cols, o.tree.thumb_cols)
@@ -36,7 +41,14 @@ function M.px_box(kind)
   -- round up to a multiple of 16 so a slightly different font size reuses the cache
   local w = math.ceil(cols * cw / 16) * 16
   local h = math.ceil(rows * ch / 16) * 16
-  return w, h
+  if size then
+    local sw = math.ceil((size.cols or cols) * cw / 16) * 16
+    local sh = math.ceil((size.rows or rows) * ch / 16) * 16
+    if sw > w or sh > h then
+      return math.max(w, sw), math.max(h, sh), true
+    end
+  end
+  return w, h, false
 end
 
 px_box = M.px_box
@@ -52,7 +64,13 @@ local function source(x)
   return x.key or x.url, x.candidates or { x.url }, x.optional == true
 end
 
-local function key(id, kind)
+--- The name of an entry. An image in a box of its own is another entry than
+--- the same image in the shared box: it is another, larger PNG.
+local function key(id, kind, size)
+  local w, h, own = px_box(kind, size)
+  if own then
+    return ("%s@%dx%d|%s"):format(kind, w, h, id)
+  end
   return kind .. "|" .. id
 end
 
@@ -82,10 +100,11 @@ end
 --- State of an image; starts loading it when nobody asked before.
 ---@param x string|image_preview.Match
 ---@param kind "thumb"|"preview"
+---@param size { cols: integer|nil, rows: integer|nil }|nil  cells it will be shown in, when not the usual ones
 ---@return image_preview.Entry
-function M.get(x, kind)
+function M.get(x, kind, size)
   local id, candidates, optional = source(x)
-  local k = key(id, kind)
+  local k = key(id, kind, size)
   local e = current(k)
   if e then
     return e
@@ -95,7 +114,7 @@ function M.get(x, kind)
     e.file, e.stamp = candidates[1], fetch.stamp(candidates[1])
   end
   entries[k] = e
-  local w, h = px_box(kind)
+  local w, h = px_box(kind, size)
   fetch.get_any(candidates, w, h, function(err, image, miss)
     if entries[k] ~= e then
       return -- reset() happened meanwhile
@@ -117,8 +136,8 @@ end
 --- State of an image if it was asked for before, else nil. Never loads.
 ---@param x string|image_preview.Match
 ---@return image_preview.Entry|nil
-function M.peek(x, kind)
-  return current(key((source(x)), kind))
+function M.peek(x, kind, size)
+  return current(key((source(x)), kind, size))
 end
 
 --- Should a view make room for this image before it is loaded? Yes for a

@@ -22,7 +22,7 @@ local uv = util.uv
 local M = {}
 
 local IDENT = "[%a_$][%w_$]*"
-local FORMAT = 1 -- of the cache file; raise it when the layout changes
+local FORMAT = 2 -- of the cache file; raise it when the layout changes
 local SLICE_NS = 10e6
 local NO_PARSE = { imports = {}, taken = {}, spans = {} }
 
@@ -269,7 +269,10 @@ end
 
 M.cache_path = cache_path
 
-local DEF_FIELDS = { "lnum", "col", "end_col", "text", "url", "candidates", "optional", "resolver", "label", "root", "path" }
+local DEF_FIELDS = {
+  "lnum", "col", "end_col", "text", "url", "candidates", "optional", "resolver", "label", "root", "path",
+  "rows", "max_cols", "part",
+}
 local MAGIC = "image_preview index\n"
 
 -- The cache file is a row of records, each a length, a newline and that many

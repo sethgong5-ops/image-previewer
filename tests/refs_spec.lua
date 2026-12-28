@@ -347,6 +347,55 @@ H.describe("references: from the text of the project", function()
     H.ok(idx.stats.images >= 12, "the index has seen the project")
   end)
 
+  H.it("keeps the size and the number of images a resolver gave, also when read from the cache file", function()
+    stop_servers()
+    local cache = vim.fn.tempname()
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir .. "/src", "p")
+    vim.fn.mkdir(dir .. "/.git", "p")
+    vim.fn.writefile({ 'export const SHOT = preview("Button");', 'export const ONE = big("hero");' }, dir .. "/src/shots.ts")
+    vim.fn.writefile({
+      'import { SHOT, ONE } from "./shots";',
+      "export const a = <img src={SHOT} />;",
+      "export const b = <img src={ONE} />;",
+    }, dir .. "/src/App.tsx")
+    local function start()
+      T.fresh({ cache_dir = cache })
+      local ip = require("image_preview")
+      ip.add_resolver({
+        name = "preview",
+        pattern = [[preview%("(%w+)"%)]],
+        resolve = function(name)
+          return { images = { "/shots/" .. name .. "/default.png", "/shots/" .. name .. "/disabled.png" }, rows = 8, max_cols = 40 }
+        end,
+      })
+      ip.add_resolver({
+        name = "big",
+        pattern = [[big%("(%w+)"%)]],
+        resolve = function(name)
+          return { "/shots/" .. name .. ".png", rows = 12 }
+        end,
+      })
+      ip._autocmds()
+      refs.reset()
+      index.reset()
+      vim.cmd("cd " .. vim.fn.fnameescape(dir))
+      return open(dir .. "/src/App.tsx")
+    end
+    local function check(out)
+      -- the constant stands for two images: both are shown where it is used
+      H.eq({ "/shots/Button/default.png", "/shots/Button/disabled.png" }, { out[2][1].url, out[2][2].url })
+      H.eq({ 8, 40, 8, 40 }, { out[2][1].rows, out[2][1].max_cols, out[2][2].rows, out[2][2].max_cols })
+      H.eq({ 1, "/shots/hero.png", 12, nil }, { #out[3], out[3][1].url, out[3][1].rows, out[3][1].max_cols })
+    end
+    check(provide(start()))
+    index.flush()
+    local buf = start()
+    local out = provide(buf)
+    H.eq(true, index.for_file(api.nvim_buf_get_name(buf)).stats.from_cache)
+    check(out)
+  end)
+
   H.it("follows default imports, arrays, maps, path aliases, require and the file's own constants", function()
     local buf = setup("Gallery.tsx")
     local out = provide(buf)

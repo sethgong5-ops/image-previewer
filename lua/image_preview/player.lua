@@ -233,7 +233,8 @@ end
 
 local function make_frames(e, image, kind)
   e.status = "framing"
-  local w, h = loader.px_box(kind)
+  -- an image shown larger than thumbnails usually are gets larger frames
+  local w, h = loader.px_box(kind, { cols = e.cols, rows = e.rows })
   local o = config.options.animation
   local max_frames = kind == "thumb" and math.min(o.max_frames, o.thumb_frames) or o.max_frames
   fetch.frames(image, w, h, function(err, frames)
